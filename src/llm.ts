@@ -26,17 +26,27 @@ export interface LlmEnv {
 export async function generateReply(env: LlmEnv, history: Anthropic.MessageParam[], maxChars: number, profile = ""): Promise<{ text: string; kind: ReplyKind }> {
   if (!env.ANTHROPIC_API_KEY) return { text: env.FALLBACK_TEXT, kind: "fallback" };
   const client = makeClient(env);
+  const ask = (messages: Anthropic.MessageParam[]) => client.messages.create({
+    model: env.ANTHROPIC_MODEL,
+    // Room for adaptive thinking plus the reply. The spoken text is capped separately
+    // (MAX_REPLY_CHARS), so this ceiling costs nothing downstream. 300 was enough for
+    // Opus 5 but Opus 5.5 thinks longer and got cut off mid-word.
+    max_tokens: 1024,
+    output_config: { effort: "low" },
+    system: profile ? `${SYSTEM_PROMPT}\n\nWhat you already know about him from earlier conversations (use it naturally, do not recite it, and do not ask again about things listed here):\n${profile}` : SYSTEM_PROMPT,
+    messages,
+  });
   try {
-    const response = await client.messages.create({
-      model: env.ANTHROPIC_MODEL,
-      // Room for adaptive thinking plus the reply. The spoken text is capped separately
-      // (MAX_REPLY_CHARS), so this ceiling costs nothing downstream. 300 was enough for
-      // Opus 5 but Opus 5.5 thinks longer and got cut off mid-word.
-      max_tokens: 1024,
-      output_config: { effort: "low" },
-      system: profile ? `${SYSTEM_PROMPT}\n\nWhat you already know about him from earlier conversations (use it naturally, do not recite it, and do not ask again about things listed here):\n${profile}` : SYSTEM_PROMPT,
-      messages: history,
-    });
+    let response: Anthropic.Message;
+    try {
+      response = await ask(history);
+    } catch (e) {
+      // A photo the API cannot process (corrupt, odd dimensions) fails the whole
+      // request with a 400. Answer the text note instead of the fallback line.
+      if (!(e instanceof Anthropic.BadRequestError) || !hasImages(history)) throw e;
+      console.warn(`claude: rejected the request with images (${e.message.slice(0, 160)}); retrying without them`);
+      response = await ask(withoutImages(history));
+    }
     if (response.stop_reason === "refusal") return { text: env.REFUSAL_TEXT, kind: "refusal" };
     let text = response.content.filter((b): b is Anthropic.TextBlock => b.type === "text").map((b) => b.text).join(" ").trim();
     text = text.replace(/\s+/g, " ");
@@ -53,6 +63,20 @@ export async function generateReply(env: LlmEnv, history: Anthropic.MessageParam
     else console.error("claude: request failed:", (e as Error).message);
     return { text: env.FALLBACK_TEXT, kind: "fallback" };
   }
+}
+
+export function hasImages(messages: Anthropic.MessageParam[]): boolean {
+  return messages.some((m) => Array.isArray(m.content) && m.content.some((b) => b.type === "image"));
+}
+
+// The same turns with every image block dropped. A turn that was only images
+// keeps a placeholder, because the API rejects empty content.
+export function withoutImages(messages: Anthropic.MessageParam[]): Anthropic.MessageParam[] {
+  return messages.map((m) => {
+    if (!Array.isArray(m.content)) return m;
+    const rest = m.content.filter((b) => b.type !== "image");
+    return { ...m, content: rest.length ? rest : "[sent a photo]" };
+  });
 }
 
 // Cut at the last sentence end before the limit, so a truncated reply still ends
