@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { trimToSentence, completeSentences, accessHeaders, generateReply } from "./llm.ts";
+import { trimToSentence, completeSentences, accessHeaders, generateReply, hasImages, withoutImages } from "./llm.ts";
 
 test("returns short text unchanged", () => {
   assert.equal(trimToSentence("Seri da!", 160), "Seri da!");
@@ -43,4 +43,21 @@ test("when a VPC binding is present, Claude calls go through it", async () => {
   assert.equal(r.text, "வணக்கம்.");
   assert.equal(seen.length, 1);
   assert.ok(seen[0].startsWith("https://litellm.aswincloud.com/"));
+});
+
+test("withoutImages drops image blocks and keeps the text of each turn", () => {
+  const img = { type: "image" as const, source: { type: "base64" as const, media_type: "image/jpeg" as const, data: "AAAA" } };
+  const turns = [
+    { role: "user" as const, content: "hi" },
+    { role: "assistant" as const, content: "hello" },
+    { role: "user" as const, content: [img, { type: "text" as const, text: "[sent a photo] paaru" }] },
+  ];
+  assert.equal(hasImages(turns), true);
+  const stripped = withoutImages(turns);
+  assert.equal(hasImages(stripped), false);
+  assert.deepEqual(stripped[2].content, [{ type: "text", text: "[sent a photo] paaru" }]);
+  assert.equal(stripped[0], turns[0]);
+  // A turn that was nothing but images still has content to send.
+  assert.deepEqual(withoutImages([{ role: "user", content: [img] }]), [{ role: "user", content: "[sent a photo]" }]);
+  assert.equal(hasImages(turns.slice(0, 2)), false);
 });
