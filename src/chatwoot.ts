@@ -170,6 +170,7 @@ export async function chatwootTokenCheck(env: ChatwootEnv): Promise<{ valid: boo
   try {
     const res = await fetch(`${env.CHATWOOT_BASE_URL.replace(/\/$/, "")}/api/v1/accounts/${env.CHATWOOT_ACCOUNT_ID}/inboxes`, {
       headers: { api_access_token: env.CHATWOOT_API_TOKEN! },
+      signal: AbortSignal.timeout(8000), // /health must answer even when Chatwoot hangs
     });
     return res.ok ? { valid: true } : { valid: false, note: `${res.status} ${(await res.text()).slice(0, 200)}` };
   } catch (e) {
@@ -186,12 +187,20 @@ const ATTACHMENT_WORDS: Record<string, string> = {
   location: "a location", contact: "a contact",
 };
 
+// A DM is at most 1000 characters on Instagram. Anything longer is not a normal
+// message; clip it so one delivery cannot bloat the prompt or the stored history.
+export const MAX_INCOMING_CHARS = 2000;
+const MAX_ATTACHMENT_NOTES = 10;
+export function clipIncoming(text: string): string {
+  return text.length > MAX_INCOMING_CHARS ? `${text.slice(0, MAX_INCOMING_CHARS)}…` : text;
+}
+
 // The text half of an incoming message: what he typed, plus a note for each
 // attachment. Photos are also sent to the model as images (imagesOf); the note is
 // what stays in the stored history, so memory never carries image data.
 export function describeIncoming(evt: ChatwootEvent): string {
-  const typed = evt.content?.trim() ?? "";
-  const notes = (evt.attachments ?? []).map((a) => `[sent ${ATTACHMENT_WORDS[a.file_type ?? ""] ?? "an attachment"}]`);
+  const typed = clipIncoming(evt.content?.trim() ?? "");
+  const notes = (evt.attachments ?? []).slice(0, MAX_ATTACHMENT_NOTES).map((a) => `[sent ${ATTACHMENT_WORDS[a.file_type ?? ""] ?? "an attachment"}]`);
   const text = [...notes, typed].filter(Boolean).join(" ");
   return text || "[sent a message]";
 }
@@ -216,29 +225,66 @@ export function sniffImageType(b: Uint8Array): ImageType | undefined {
   return undefined;
 }
 
-function hexStart(buf: ArrayBuffer): string {
-  return [...new Uint8Array(buf.slice(0, 12))].map((x) => x.toString(16).padStart(2, "0")).join("");
+function hexStart(bytes: Uint8Array): string {
+  return [...bytes.slice(0, 12)].map((x) => x.toString(16).padStart(2, "0")).join("");
 }
+
+// Reads a response body, giving up as soon as it exceeds `max` bytes, so an
+// oversized (or endless) download is never buffered whole. Undefined when over.
+export async function readCapped(res: { headers: Headers; body: ReadableStream<Uint8Array> | null }, max: number): Promise<Uint8Array | undefined> {
+  const declared = Number(res.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > max) { await res.body?.cancel().catch(() => {}); return undefined; }
+  if (!res.body) return new Uint8Array(0);
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > max) { await reader.cancel().catch(() => {}); return undefined; }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const c of chunks) { out.set(c, at); at += c.byteLength; }
+  return out;
+}
+
+// Only fetch what looks like a public CDN link: https, no credentials in the URL.
+export function isFetchableImageUrl(raw: string | undefined): boolean {
+  if (!raw) return false;
+  let u: URL;
+  try { u = new URL(raw); } catch { return false; }
+  return u.protocol === "https:" && !u.username && !u.password;
+}
+
+const IMAGE_FETCH_TIMEOUT_MS = 8000;
 
 // Downloads one photo for the model. Returns undefined (and the reply falls back to
 // the text note) on any failure: expired CDN link, unsupported type, too large.
 export async function fetchImage(a: ChatwootAttachment): Promise<{ media_type: ImageType; data: string } | undefined> {
   try {
+    if (!isFetchableImageUrl(a.data_url)) { console.warn("image skipped: not an https url"); return undefined; }
     // Meta's CDN answers a request without a User-Agent with a redirect to an HTML
     // page, and Workers' fetch sends none by default.
-    const res = await fetch(a.data_url!, { redirect: "follow", headers: { "user-agent": "Mozilla/5.0 (compatible; ig-voice-reply/1.0; +https://ig-reply.aswincloud.com)" } });
-    if (!res.ok) { console.warn(`image fetch ${res.status}`); return undefined; }
-    const buf = await res.arrayBuffer();
-    if (buf.byteLength > MAX_IMAGE_BYTES) { console.warn(`image too large: ${buf.byteLength} bytes`); return undefined; }
+    const res = await fetch(a.data_url!, {
+      redirect: "follow",
+      headers: { "user-agent": "Mozilla/5.0 (compatible; ig-voice-reply/1.0; +https://ig-reply.aswincloud.com)" },
+      signal: AbortSignal.timeout(IMAGE_FETCH_TIMEOUT_MS),
+    });
+    if (!res.ok) { console.warn(`image fetch ${res.status}`); await res.body?.cancel().catch(() => {}); return undefined; }
+    const bytes = await readCapped(res, MAX_IMAGE_BYTES);
+    if (!bytes) { console.warn(`image too large: over ${MAX_IMAGE_BYTES} bytes`); return undefined; }
     // Trust the bytes, not the header: a CDN can serve WebP (or an error page)
     // under a JPEG content-type, and Claude rejects a mismatched media type with
     // "Could not process image".
-    const media_type = sniffImageType(new Uint8Array(buf));
+    const media_type = sniffImageType(bytes);
     if (!media_type) {
-      console.warn(`not a supported image: header ${res.headers.get("content-type")}, ${buf.byteLength} bytes, starts ${hexStart(buf)}`);
+      console.warn(`not a supported image: header ${res.headers.get("content-type")}, ${bytes.byteLength} bytes, starts ${hexStart(bytes)}`);
       return undefined;
     }
-    return { media_type, data: Buffer.from(buf).toString("base64") };
+    return { media_type, data: Buffer.from(bytes).toString("base64") };
   } catch (e) {
     console.warn("image fetch failed:", (e as Error).message);
     return undefined;

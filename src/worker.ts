@@ -22,7 +22,7 @@ import { generateReply, updateProfile } from "./llm.ts";
 import {
   type ChatwootEvent, verifyChatwootSignature, safeEqual, isIncomingMessage, contactOf, instagramUsername,
   contactMatches, describeContact, sendChatwootAudio, sendChatwootNote, chatwootTokenCheck,
-  describeIncoming, imagesOf, fetchImage,
+  describeIncoming, imagesOf, fetchImage, readCapped, clipIncoming,
 } from "./chatwoot.ts";
 
 interface Env {
@@ -66,13 +66,16 @@ const PCM_RATE = 24000; // must match output_format=pcm_24000 below
 const AUDIO_TTL_S = 300; // Instagram fetches within seconds; 5 min is generous
 const SEEN_TTL_S = 600; // deliveries get retried; dedupe on message id
 const TOKEN_CHECK_TTL_S = 300; // /health re-validates tokens at most this often
-const VERSION = "0.7.3";
+const VERSION = "0.7.4";
 const HISTORY_TURNS = 30; // messages kept per person for context
 // History and the long-term profile are kept indefinitely (no KV expiry): the friend
 // may not write for weeks. History is bounded by HISTORY_TURNS instead.
 const PROFILE_EVERY = 10; // refresh the long-term profile every N of his messages
 const USAGE_TTL_S = 45 * 86400; // long enough to roll over after a quiet stretch
 const CHATWOOT_PREFIX = "/chatwoot/";
+const MAX_BODY_BYTES = 1024 * 1024; // webhook deliveries are a few KB; refuse anything far larger unread
+const GATEWAY_CHECK_TTL_MS = 60_000; // /health probes the LLM gateway at most this often per isolate
+const UPSTREAM_CHECK_TIMEOUT_MS = 8000; // a hung upstream must not hang /health
 
 // ---- Meta webhook payload (only the fields used) ----------------------------
 interface MessagingEvent {
@@ -98,7 +101,8 @@ export default {
       // Verify BEFORE parsing. The signature is over the raw bytes, so read them
       // once and reuse.
       if (!env.META_APP_SECRET) return text("META_APP_SECRET not configured", 503);
-      const raw = await req.arrayBuffer();
+      const raw = await readCapped(req, MAX_BODY_BYTES);
+      if (!raw) return text("payload too large", 413);
       const ok = await verifyMetaSignature(raw, req.headers.get("x-hub-signature-256"), env.META_APP_SECRET);
       if (!ok) return text("bad signature", 401);
 
@@ -118,7 +122,8 @@ export default {
       // to probe. When a signing secret is also set, the signature must check out.
       if (!env.CHATWOOT_WEBHOOK_TOKEN) return text("CHATWOOT_WEBHOOK_TOKEN not configured", 503);
       if (!safeEqual(url.pathname.slice(CHATWOOT_PREFIX.length), env.CHATWOOT_WEBHOOK_TOKEN)) return text("not found", 404);
-      const raw = await req.arrayBuffer();
+      const raw = await readCapped(req, MAX_BODY_BYTES);
+      if (!raw) return text("payload too large", 413);
       if (env.CHATWOOT_WEBHOOK_SECRET) {
         const ok = await verifyChatwootSignature(raw, req.headers.get("x-chatwoot-timestamp"), req.headers.get("x-chatwoot-signature"), env.CHATWOOT_WEBHOOK_SECRET);
         if (!ok) return text("bad signature", 401);
@@ -142,7 +147,7 @@ function verifyHandshake(url: URL, env: Env): Response {
   const token = url.searchParams.get("hub.verify_token");
   const challenge = url.searchParams.get("hub.challenge");
   if (!env.WEBHOOK_VERIFY_TOKEN) return text("WEBHOOK_VERIFY_TOKEN not configured", 503);
-  if (mode !== "subscribe" || token !== env.WEBHOOK_VERIFY_TOKEN || !challenge) return text("forbidden", 403);
+  if (mode !== "subscribe" || !token || !safeEqual(token, env.WEBHOOK_VERIFY_TOKEN) || !challenge) return text("forbidden", 403);
   // Meta expects the challenge echoed back as the bare body.
   return text(challenge);
 }
@@ -243,7 +248,7 @@ async function handleEvent(evt: MessagingEvent, env: Env): Promise<void> {
   }
   if (msg.mid && !(await firstSighting(env, `seen:${msg.mid}`))) return;
 
-  await replyTo(env, { key: from, label: `igsid ${from}` }, msg.text?.trim() || "[sent an attachment]", async (wav) => {
+  await replyTo(env, { key: from, label: `igsid ${from}` }, clipIncoming(msg.text?.trim() ?? "") || "[sent an attachment]", async (wav) => {
     // Instagram fetches the audio from us, so park it in KV briefly.
     const key = crypto.randomUUID();
     await env.KV.put(`audio:${key}`, wav, { expirationTtl: AUDIO_TTL_S });
@@ -314,7 +319,7 @@ async function replyTo(env: Env, person: Person, incoming: string, deliver: Deli
   const today = istDate();
   const used = Number((await env.KV.get(`usage:${today}`)) ?? 0);
   const limit = await todaysAllowance(env, today);
-  const maxChars = parseInt(env.MAX_REPLY_CHARS || "160", 10);
+  const maxChars = parseInt(env.MAX_REPLY_CHARS || "160", 10) || 160; // a typo in the var must not disable the cap
   const signoffSent = !!(await env.KV.get(`signoff:${today}`));
   const decision = decideBudget(used, limit, maxChars, env.SIGNOFF_TEXT.length + 10, signoffSent);
   if (decision.kind === "stop") { console.log(`budget: ${used}/${limit} credits used today, staying quiet`); return; }
@@ -391,7 +396,21 @@ async function todaysAllowance(env: Env, today: string): Promise<number> {
 
 // Can the Worker reach the LLM gateway? Through the Workers VPC binding when bound (the gateway is
 // tailnet-only), else over the internet. Uses LiteLLM's unauthenticated liveness endpoint.
-async function gatewayStatus(env: Env): Promise<{ via: string; reachable: boolean; status?: number; error?: string }> {
+// /health is public, so the probe is remembered briefly: polling (or hammering) it
+// must not turn into a request to the private gateway every time.
+interface GatewayStatus { via: string; reachable: boolean; status?: number; error?: string; checked_at?: string }
+let gatewayMemo: { at: number; base: string; status: GatewayStatus } | undefined;
+
+async function gatewayStatus(env: Env): Promise<GatewayStatus> {
+  if (!env.ANTHROPIC_BASE_URL) return { via: "direct api", reachable: true };
+  const now = Date.now();
+  if (gatewayMemo && gatewayMemo.base === env.ANTHROPIC_BASE_URL && now - gatewayMemo.at < GATEWAY_CHECK_TTL_MS) return gatewayMemo.status;
+  const status = { ...(await probeGateway(env)), checked_at: new Date(now).toISOString() };
+  gatewayMemo = { at: now, base: env.ANTHROPIC_BASE_URL, status };
+  return status;
+}
+
+async function probeGateway(env: Env): Promise<GatewayStatus> {
   if (!env.ANTHROPIC_BASE_URL) return { via: "direct api", reachable: true };
   const url = `${env.ANTHROPIC_BASE_URL.replace(/\/$/, "")}/health/liveliness`;
   const via = env.LITELLM_VPC ? "workers vpc" : "internet";
@@ -464,6 +483,7 @@ async function metaTokenCheck(env: Env): Promise<{ valid: boolean; note?: string
   try {
     const res = await fetch(`https://graph.facebook.com/${env.GRAPH_API_VERSION}/${env.IG_PAGE_ID}?fields=id`, {
       headers: { authorization: `Bearer ${env.IG_ACCESS_TOKEN}` },
+      signal: AbortSignal.timeout(UPSTREAM_CHECK_TIMEOUT_MS),
     });
     return res.ok ? { valid: true } : { valid: false, note: (await res.text()).slice(0, 200) };
   } catch (e) {
