@@ -12,7 +12,7 @@ that person DMs your Instagram account
   → sender is the allowlisted IGSID?   no → drop
   → daily credit budget: room? / sign off once / stay quiet
   → Claude writes the reply from the last few turns   (persona: src/prompt.ts)
-  → ElevenLabs eleven_v3 TTS  (raw PCM)
+  → ElevenLabs TTS  (raw PCM)
   → 44-byte WAV header prepended
   → stored in KV for 5 minutes
   → Graph API: send audio attachment by URL
@@ -164,7 +164,7 @@ From this point other senders are dropped without being logged.
 ### 5. Test
 
 Have the person send a message. Within a few seconds a voice note appears in the
-thread, from you. `npm run tail` shows `replied to … with N bytes of audio`.
+thread, from you. `npm run tail` shows `replied (reply) to …: N chars = N credits, N bytes audio`.
 
 `sh scripts/check.sh` smoke-tests a deployment with no secrets involved: it confirms
 unsigned and wrongly signed webhook posts are refused and that nothing unexpected is
@@ -238,23 +238,33 @@ Non-secret settings live in `wrangler.jsonc` under `vars`.
 |---|---|---|
 | `ANTHROPIC_MODEL` | `claude-opus-5-5` | writes the reply |
 | `MAX_REPLY_CHARS` | `180` | hard cap on a spoken reply; trimmed at a sentence end |
-| `DAILY_CREDIT_LIMIT` | `1500` | ElevenLabs credits per IST day; `0` disables |
+| `DAILY_CREDIT_LIMIT` | `1500` | ElevenLabs credits added per IST day; `0` disables |
+| `DAILY_CREDIT_MAX` | `4000` | unused credits carry forward to later days; the balance never exceeds this |
 | `SIGNOFF_TEXT` | Tamil "I have some work, talk later" | spoken once when the budget is nearly gone |
 | `REFUSAL_TEXT` | Tamil "let's not talk about that" | spoken when Claude declines |
-| `FALLBACK_TEXT` | Tamil "saw your message, Aswin will reply" | spoken when Claude is unreachable |
+| `FALLBACK_TEXT` | Tamil "didn't catch that, say it again?" | spoken when Claude is unreachable |
 | `REPLY_COOLDOWN_MINUTES` | `0` | `0` replies to every message; `60` behaves like an away message |
 | `ELEVENLABS_MODEL_ID` | `eleven_v4` | most expressive, follows tags like `[laughs]`; `eleven_v4_turbo` is the low-latency variant |
 | `GRAPH_API_VERSION` | `v24.0` | bump occasionally |
 | `PUBLIC_ORIGIN` | the custom domain | where Instagram fetches audio from |
-| `CHATWOOT_BASE_URL` | `https://app.chatwoot.com` | Chatwoot route: the Chatwoot installation |
-| `CHATWOOT_ACCOUNT_ID` | empty | Chatwoot route: the account whose inbox is connected |
-| `CHATWOOT_INBOX_ID` | empty | Chatwoot route: act on this inbox only; empty means every inbox |
+| `CHATWOOT_BASE_URL` | the self-hosted instance | Chatwoot route: the Chatwoot installation (`https://app.chatwoot.com` for Chatwoot Cloud) |
+| `CHATWOOT_ACCOUNT_ID` | `2` | Chatwoot route: the account whose inbox is connected |
+| `CHATWOOT_INBOX_ID` | `6` | Chatwoot route: act on this inbox only; empty means every inbox |
 
 ## Operations
 
-**`GET /health`** returns JSON: which secret groups are configured and whether the
-Page token still works. It answers `503` when anything is unconfigured or the token
-is invalid, so a status page can watch it.
+**`GET /health`** returns JSON: which secret groups are configured, whether the
+Page token and the Chatwoot token still work, whether the LLM gateway is reachable,
+and today's credit usage. It answers `200` when the Worker can speak and at least
+one route will actually reply, `503` otherwise, so a status page can watch it. It is
+public and unauthenticated, so everything it checks upstream is cached (tokens for
+five minutes in KV, the gateway probe for a minute per isolate) and time-limited:
+polling it often costs nothing upstream, and a hung upstream cannot hang it.
+
+**Limits.** Webhook bodies over 1 MB are refused with `413` before they are parsed.
+A message longer than 2000 characters is clipped before it reaches Claude or the
+stored history. Photos are fetched over `https` only, with a timeout, and the
+download is abandoned once it passes the size Claude accepts.
 
 **Token validity.** The Page token does not expire, but it can be invalidated
 (see "Why it is shaped this way"). `/health` makes a live call to Meta to check it,
@@ -274,7 +284,8 @@ first 300 characters of the response body, which is where Meta puts the useful p
 | `graph send 400` mentioning the attachment | Instagram could not fetch the audio. Check `PUBLIC_ORIGIN` is reachable and returns `audio/wav` |
 | `graph send 190`, or `/health` shows `token.valid: false` | token invalidated. Repeat 2c and 2d, then `wrangler secret put IG_ACCESS_TOKEN` |
 | `(#200) … pages_messaging` or `pages_manage_metadata` when subscribing the Page | those two scopes were not in the Explorer grant. Repeat 2c with all five, then 2d and 2e |
-| voice note arrives but is silent or very short | `REPLY_TEXT` empty, or ElevenLabs returned an error body that was stored as audio. Check the tail for `elevenlabs 4xx` |
+| no voice note, and the tail shows `elevenlabs 4xx` | bad API key or voice id, a Voice Library voice not added to *My Voices*, or the ElevenLabs account is out of credits |
+| he sent a photo and the reply ignores what is in it | the photo could not be fetched or Claude rejected it; the reply was written from the `[sent a photo]` note instead. The tail says which (`image fetch …`, `not a supported image`, `rejected the request with images`) |
 | replies twice | cooldown is `0` and the person sent two messages. Set `REPLY_COOLDOWN_MINUTES` |
 
 ## Development
@@ -282,7 +293,7 @@ first 300 characters of the response body, which is where Meta puts the useful p
 ```sh
 cp .dev.vars.example .dev.vars   # fill in
 npm run dev                      # http://localhost:8787
-npm test                         # WAV header + signature verification
+npm test                         # unit tests, plus the Worker end to end against stubbed upstreams
 npm run typecheck
 sh scripts/check.sh http://localhost:8787
 ```
@@ -295,8 +306,13 @@ pronounced as Tamil), one or two sentences under `MAX_REPLY_CHARS`, no 18+ conte
 behalf, and honest about being a voice assistant if asked directly. Edit it freely; it
 is plain text and a change is a reviewable commit.
 
-The last `12` messages per person are kept in KV for 48 hours so replies follow the
-conversation. If Claude declines a topic, `REFUSAL_TEXT` is spoken instead (a light
+The last `30` messages per person are kept in KV, with no expiry, so replies follow
+the conversation even after a quiet few weeks. Every tenth message Claude also folds
+what the friend has said about himself into a short long-term profile (at most 1500
+characters, `profile:<person>` in KV) that goes into every later prompt. Photos sent
+through the Chatwoot route are shown to Claude for that one turn; the history keeps
+only a `[sent a photo]` note. If Claude cannot process a photo, the reply is written
+from that note instead. If Claude declines a topic, `REFUSAL_TEXT` is spoken instead (a light
 deflection, which is the intended outcome for 18+ content, so no fallback model is
 configured). If Claude is unreachable, `FALLBACK_TEXT` is spoken so the friend still
 hears something.
@@ -304,7 +320,8 @@ hears something.
 ## The daily budget
 
 `DAILY_CREDIT_LIMIT` is ElevenLabs credits per day in the owner's timezone
-(Asia/Kolkata). Spend is recorded from the `character-cost` header ElevenLabs returns
+(Asia/Kolkata). Credits not spent carry forward to the following days, up to a
+balance of `DAILY_CREDIT_MAX`. Spend is recorded from the `character-cost` header ElevenLabs returns
 with every TTS response, in KV under `usage:<date>`, so it matches what the account is
 actually billed. (Observed: `eleven_v3` charges about half a credit per character on
 Tamil script.) The account's own counter is not readable when the API key is scoped to
@@ -313,7 +330,8 @@ Tamil script.) The account's own counter is not readable when the API key is sco
 When the remainder can no longer fit another reply plus the sign-off, `SIGNOFF_TEXT`
 is spoken once ("Seri, enaku konjam work iruku. Naan aprom pesuren!") and the Worker
 stays quiet until the next day. `0` disables the budget. `/health` shows
-`usage_today`.
+`usage_today`: `credits_used`, and `limit`, today's allowance including what was
+carried forward.
 
 Two messages arriving in the same second can both read the old counter; the budget
 is a guard rail, not an accounting system.
