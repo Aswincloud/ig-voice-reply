@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
-import { verifyChatwootSignature, safeEqual, isIncomingMessage, contactOf, contactMatches, instagramUsername, audioForm, describeIncoming, imagesOf, sniffImageType, type ChatwootEvent } from "./chatwoot.ts";
+import { verifyChatwootSignature, safeEqual, isIncomingMessage, contactOf, contactMatches, instagramUsername, audioForm, describeIncoming, imagesOf, sniffImageType, readCapped, isFetchableImageUrl, clipIncoming, MAX_INCOMING_CHARS, type ChatwootEvent } from "./chatwoot.ts";
 
 const secret = "whsec_test";
 const body = JSON.stringify({ event: "message_created", id: 1, content: "hi" });
@@ -112,4 +112,33 @@ test("image type comes from the bytes, not the header", () => {
   assert.equal(sniffImageType(new TextEncoder().encode("RIFF\x00\x00\x00\x00WEBPVP8 ")), "image/webp");
   assert.equal(sniffImageType(new TextEncoder().encode("<!DOCTYPE html>")), undefined);
   assert.equal(sniffImageType(new Uint8Array([])), undefined);
+});
+
+test("readCapped returns the body when it fits and gives up once it does not", async () => {
+  const body = new Uint8Array(1000).fill(7);
+  assert.deepEqual(await readCapped(new Response(body), 1000), body);
+  assert.equal(await readCapped(new Response(body), 999), undefined);
+  // A declared length over the cap is refused without reading.
+  assert.equal(await readCapped({ headers: new Headers({ "content-length": "5000" }), body: null }, 1000), undefined);
+  // No declared length: counted while streaming, across chunks.
+  const chunked = () => new ReadableStream<Uint8Array>({ start(c) { for (let i = 0; i < 4; i++) c.enqueue(new Uint8Array(300)); c.close(); } });
+  assert.equal((await readCapped({ headers: new Headers(), body: chunked() }, 1200))?.byteLength, 1200);
+  assert.equal(await readCapped({ headers: new Headers(), body: chunked() }, 1199), undefined);
+  assert.equal((await readCapped({ headers: new Headers(), body: null }, 10))?.byteLength, 0);
+});
+
+test("only https links without credentials are fetched as photos", () => {
+  assert.equal(isFetchableImageUrl("https://scontent.cdninstagram.com/v/t1/photo.jpg?sig=abc"), true);
+  for (const bad of [undefined, "", "not a url", "http://scontent.cdninstagram.com/p.jpg", "file:///etc/passwd", "data:image/png;base64,AAAA", "https://user:pw@cdn.example/p.jpg"]) {
+    assert.equal(isFetchableImageUrl(bad), false, String(bad));
+  }
+});
+
+test("an over-long message is clipped, a normal one is untouched", () => {
+  assert.equal(clipIncoming("hi da"), "hi da");
+  const long = "அ".repeat(MAX_INCOMING_CHARS + 500);
+  assert.equal(clipIncoming(long).length, MAX_INCOMING_CHARS + 1);
+  assert.ok(describeIncoming({ content: long }).length <= MAX_INCOMING_CHARS + 1);
+  const many = Array.from({ length: 200 }, () => ({ file_type: "image" }));
+  assert.equal(describeIncoming({ attachments: many }).split("[sent a photo]").length - 1, 10);
 });

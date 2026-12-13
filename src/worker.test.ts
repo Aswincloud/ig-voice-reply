@@ -1,0 +1,378 @@
+// End-to-end tests of the Worker's fetch handler, offline: KV is an in-memory map
+// and every outbound call (Claude, ElevenLabs, Chatwoot, Graph API) is answered by
+// a stub. These cover the wiring the unit tests cannot: who gets refused, who gets
+// a voice note, and what is recorded afterwards.
+import { test, beforeEach, afterEach } from "node:test";
+import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
+import worker from "./worker.ts";
+
+// ---- fakes -------------------------------------------------------------------
+
+class FakeKV {
+  store = new Map<string, string | ArrayBuffer>();
+  async get(key: string, opts?: { type?: string } | string): Promise<unknown> {
+    const v = this.store.get(key);
+    if (v === undefined) return null;
+    const type = typeof opts === "string" ? opts : opts?.type;
+    if (type === "json") return JSON.parse(v as string);
+    return v;
+  }
+  async put(key: string, value: string | ArrayBuffer): Promise<void> { this.store.set(key, value); }
+}
+
+interface Call { url: string; method: string; headers: Headers; body: unknown }
+let calls: Call[] = [];
+let claude: (body: { messages: { content: unknown }[] }) => Response;
+const realFetch = globalThis.fetch;
+const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 0x10, 0x4a, 0x46, 0x49, 0x46, 0, 1]);
+
+const claudeSays = (text: string, stop_reason = "end_turn") => Response.json({
+  id: "msg_test", type: "message", role: "assistant", model: "test", content: [{ type: "text", text }],
+  stop_reason, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 },
+});
+
+beforeEach(() => {
+  calls = [];
+  claude = () => claudeSays("வணக்கம் டா! எப்படி இருக்க?");
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = new Request(input as RequestInfo, init);
+    const url = req.url;
+    const isJson = (req.headers.get("content-type") ?? "").includes("json");
+    const body = req.method === "GET" ? undefined : isJson ? await req.json() : await req.formData();
+    calls.push({ url, method: req.method, headers: req.headers, body });
+    // Matched by path, not host: the SDK honours ANTHROPIC_BASE_URL from the environment.
+    if (isClaude(url)) return claude(body as { messages: { content: unknown }[] });
+    if (url.startsWith("https://api.elevenlabs.io/")) return new Response(new Uint8Array(480), { headers: { "character-cost": "12" } });
+    if (url.startsWith("https://cdn.example/")) return new Response(JPEG, { headers: { "content-type": "image/jpeg" } });
+    if (url.startsWith("https://chatwoot.example/") || url.startsWith("https://graph.facebook.com/")) return Response.json({ id: 1 });
+    return new Response("unexpected", { status: 500 });
+  }) as typeof fetch;
+});
+afterEach(() => { globalThis.fetch = realFetch; });
+
+const isClaude = (url: string) => new URL(url).pathname.endsWith("/v1/messages");
+const calledTo = (prefix: string) => calls.filter((c) => c.url.startsWith(prefix));
+
+function makeEnv(over: Record<string, unknown> = {}) {
+  return {
+    KV: new FakeKV(),
+    PUBLIC_ORIGIN: "https://bot.example",
+    GRAPH_API_VERSION: "v24.0",
+    ELEVENLABS_MODEL_ID: "eleven_v4",
+    REPLY_COOLDOWN_MINUTES: "0",
+    ANTHROPIC_MODEL: "claude-test",
+    DAILY_CREDIT_LIMIT: "1500",
+    DAILY_CREDIT_MAX: "4000",
+    MAX_REPLY_CHARS: "180",
+    SIGNOFF_TEXT: "bye for today",
+    REFUSAL_TEXT: "not that",
+    FALLBACK_TEXT: "say again?",
+    CHATWOOT_BASE_URL: "https://chatwoot.example",
+    CHATWOOT_ACCOUNT_ID: "2",
+    CHATWOOT_INBOX_ID: "6",
+    ELEVENLABS_API_KEY: "test-eleven",
+    ELEVENLABS_VOICE_ID: "voice",
+    ANTHROPIC_API_KEY: "test-anthropic",
+    META_APP_SECRET: "test-app-secret",
+    WEBHOOK_VERIFY_TOKEN: "test-verify",
+    IG_ACCESS_TOKEN: "test-page-token",
+    IG_PAGE_ID: "111",
+    IG_USER_ID: "17841000000000000",
+    ALLOWED_IGSID: "999",
+    CHATWOOT_API_TOKEN: "test-chatwoot",
+    CHATWOOT_WEBHOOK_TOKEN: "path-token",
+    CHATWOOT_ALLOWED_CONTACT: "friend",
+    ...over,
+  };
+}
+type TestEnv = ReturnType<typeof makeEnv>;
+
+// Runs one request and waits for the work the handler deferred with waitUntil.
+async function run(env: TestEnv, req: Request): Promise<Response> {
+  const pending: Promise<unknown>[] = [];
+  const ctx = { waitUntil: (p: Promise<unknown>) => { pending.push(p); }, passThroughOnException() {} };
+  const res = await worker.fetch(req as never, env as never, ctx as never);
+  await Promise.all(pending);
+  return res as unknown as Response;
+}
+
+const get = (path: string) => new Request(`https://bot.example${path}`);
+function metaPost(payload: unknown, secret = "test-app-secret"): Request {
+  const body = JSON.stringify(payload);
+  const sig = `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`;
+  return new Request("https://bot.example/webhook", { method: "POST", headers: { "x-hub-signature-256": sig, "content-type": "application/json" }, body });
+}
+const dm = (from: string, text: string, mid = "m1", extra: Record<string, unknown> = {}) => ({
+  object: "instagram",
+  entry: [{ id: "17841000000000000", messaging: [{ sender: { id: from }, recipient: { id: "17841000000000000" }, message: { mid, text, ...extra } }] }],
+});
+function chatwootPost(evt: unknown, token = "path-token", headers: Record<string, string> = {}): Request {
+  return new Request(`https://bot.example/chatwoot/${token}`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(evt) });
+}
+const cwMessage = (over: Record<string, unknown> = {}) => ({
+  event: "message_created", id: 501, content: "hi da", message_type: "incoming", private: false,
+  sender: { id: 12, name: "Friend", additional_attributes: { social_instagram_user_name: "friend" } },
+  conversation: { id: 77, inbox_id: 6 }, inbox: { id: 6 },
+  ...over,
+});
+
+// ---- refusing ----------------------------------------------------------------
+
+test("webhook handshake echoes the challenge only for the right verify token", async () => {
+  const env = makeEnv();
+  const ok = await run(env, get("/webhook?hub.mode=subscribe&hub.verify_token=test-verify&hub.challenge=abc123"));
+  assert.equal(ok.status, 200);
+  assert.equal((await ok.text()).trim(), "abc123");
+  assert.equal((await run(env, get("/webhook?hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=abc123"))).status, 403);
+  assert.equal((await run(env, get("/webhook?hub.mode=subscribe&hub.challenge=abc123"))).status, 403);
+  assert.equal((await run(env, get("/webhook?hub.mode=other&hub.verify_token=test-verify&hub.challenge=abc123"))).status, 403);
+});
+
+test("an unsigned or wrongly signed webhook POST is refused and nothing is sent", async () => {
+  const env = makeEnv();
+  const unsigned = new Request("https://bot.example/webhook", { method: "POST", body: JSON.stringify(dm("999", "hi")) });
+  assert.equal((await run(env, unsigned)).status, 401);
+  assert.equal((await run(env, metaPost(dm("999", "hi"), "some-other-secret"))).status, 401);
+  assert.equal(calls.length, 0);
+});
+
+test("webhook routes answer 503 until their secret is configured", async () => {
+  const env = makeEnv({ META_APP_SECRET: undefined, WEBHOOK_VERIFY_TOKEN: undefined, CHATWOOT_WEBHOOK_TOKEN: undefined });
+  assert.equal((await run(env, metaPost(dm("999", "hi")))).status, 503);
+  assert.equal((await run(env, get("/webhook?hub.mode=subscribe&hub.verify_token=x&hub.challenge=y"))).status, 503);
+  assert.equal((await run(env, chatwootPost(cwMessage(), ""))).status, 503);
+});
+
+test("an oversized webhook body is refused with 413 before it is processed", async () => {
+  const env = makeEnv();
+  const big = "x".repeat(1024 * 1024 + 1);
+  const declared = new Request("https://bot.example/webhook", { method: "POST", headers: { "content-length": String(big.length) }, body: big });
+  assert.equal((await run(env, declared)).status, 413);
+  // No content-length to trust: the cap is enforced while reading.
+  const streamed = new Request("https://bot.example/chatwoot/path-token", {
+    method: "POST",
+    body: new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(big)); c.close(); } }),
+    duplex: "half",
+  } as RequestInit);
+  assert.equal((await run(env, streamed)).status, 413);
+  assert.equal(calls.length, 0);
+});
+
+test("a wrong Chatwoot path token is a plain 404", async () => {
+  const env = makeEnv();
+  const res = await run(env, chatwootPost(cwMessage(), "not-the-token"));
+  assert.equal(res.status, 404);
+  assert.equal(calls.length, 0);
+});
+
+test("with a signing secret set, an unsigned Chatwoot delivery is refused", async () => {
+  const env = makeEnv({ CHATWOOT_WEBHOOK_SECRET: "whsec" });
+  assert.equal((await run(env, chatwootPost(cwMessage()))).status, 401);
+  const body = JSON.stringify(cwMessage());
+  const ts = String(Math.floor(Date.now() / 1000));
+  const sig = `sha256=${createHmac("sha256", "whsec").update(`${ts}.${body}`).digest("hex")}`;
+  const signed = await run(env, chatwootPost(cwMessage(), "path-token", { "x-chatwoot-timestamp": ts, "x-chatwoot-signature": sig }));
+  assert.equal(signed.status, 200);
+  assert.equal(calledTo("https://api.elevenlabs.io/").length, 1);
+});
+
+test("unknown paths and malformed audio keys are 404", async () => {
+  const env = makeEnv();
+  for (const path of ["/", "/nope", "/audio/../etc/passwd", "/audio/00000000-0000-0000-0000-000000000000", "/chatwoot/path-token"]) {
+    assert.equal((await run(env, get(path))).status, 404, path);
+  }
+});
+
+// ---- Meta route ----------------------------------------------------------------
+
+test("Meta route: the allowlisted person gets a voice note that Instagram can fetch", async () => {
+  const env = makeEnv();
+  const res = await run(env, metaPost(dm("999", "hi da")));
+  assert.equal(res.status, 200);
+
+  const [tts] = calledTo("https://api.elevenlabs.io/");
+  assert.equal((tts.body as { text: string }).text, "வணக்கம் டா! எப்படி இருக்க?");
+  const [send] = calledTo("https://graph.facebook.com/v24.0/111/messages");
+  const sent = send.body as { recipient: { id: string }; message: { attachment: { type: string; payload: { url: string } } } };
+  assert.equal(sent.recipient.id, "999");
+  assert.equal(sent.message.attachment.type, "audio");
+  assert.match(sent.message.attachment.payload.url, /^https:\/\/bot\.example\/audio\/[0-9a-f-]{36}$/);
+
+  const audio = await run(env, get(new URL(sent.message.attachment.payload.url).pathname));
+  assert.equal(audio.status, 200);
+  assert.equal(audio.headers.get("content-type"), "audio/wav");
+  const wav = new Uint8Array(await audio.arrayBuffer());
+  assert.equal(wav.byteLength, 44 + 480);
+  assert.equal(new TextDecoder().decode(wav.slice(0, 4)), "RIFF");
+
+  const history = await env.KV.get("history:999", { type: "json" });
+  assert.deepEqual(history, [{ role: "user", content: "hi da" }, { role: "assistant", content: "வணக்கம் டா! எப்படி இருக்க?" }]);
+});
+
+test("Meta route: a redelivery of the same message id is answered once", async () => {
+  const env = makeEnv();
+  await run(env, metaPost(dm("999", "hi da", "same-mid")));
+  await run(env, metaPost(dm("999", "hi da", "same-mid")));
+  assert.equal(calledTo("https://api.elevenlabs.io/").length, 1);
+  assert.equal(calledTo("https://graph.facebook.com/").length, 1);
+});
+
+test("Meta route: other senders, echoes and other accounts are dropped", async () => {
+  const env = makeEnv();
+  await run(env, metaPost(dm("12345", "hello")));
+  await run(env, metaPost(dm("999", "my own send", "m2", { is_echo: true })));
+  const otherAccount = dm("999", "hi");
+  otherAccount.entry[0].id = "17841999999999999";
+  await run(env, metaPost(otherAccount));
+  await run(env, metaPost({ object: "page", entry: dm("999", "hi").entry }));
+  assert.equal(calls.length, 0);
+  assert.equal(await env.KV.get("history:12345"), null);
+});
+
+test("Meta route: discovery mode records the sender and replies to nobody", async () => {
+  const env = makeEnv({ ALLOWED_IGSID: undefined });
+  await run(env, metaPost(dm("4242", "hello")));
+  assert.equal(calls.length, 0);
+  assert.equal(((await env.KV.get("discovery:last", { type: "json" })) as { sender: string }).sender, "4242");
+});
+
+test("Meta route: an absurdly long message is clipped before it reaches the model or the history", async () => {
+  const env = makeEnv();
+  await run(env, metaPost(dm("999", "அ".repeat(50_000))));
+  const [{ content }] = (await env.KV.get("history:999", { type: "json" })) as { content: string }[];
+  assert.ok(content.length <= 2001, `stored ${content.length} chars`);
+});
+
+// ---- Chatwoot route ------------------------------------------------------------
+
+test("Chatwoot route: the allowlisted contact gets an audio attachment and a private note", async () => {
+  const env = makeEnv();
+  const res = await run(env, chatwootPost(cwMessage()));
+  assert.equal(res.status, 200);
+  const posts = calledTo("https://chatwoot.example/api/v1/accounts/2/conversations/77/messages");
+  assert.equal(posts.length, 2);
+  const form = posts[0].body as FormData;
+  assert.equal(form.get("message_type"), "outgoing");
+  assert.equal((form.get("attachments[]") as File).type, "audio/wav");
+  assert.equal(posts[0].headers.get("api_access_token"), "test-chatwoot");
+  assert.deepEqual(posts[1].body, { content: "🔊 வணக்கம் டா! எப்படி இருக்க?", message_type: "outgoing", private: true });
+  // What ElevenLabs said it charged (the character-cost header) is what the budget records.
+  const usageKey = [...env.KV.store.keys()].find((k) => k.startsWith("usage:"))!;
+  assert.equal(await env.KV.get(usageKey), "12");
+});
+
+test("Chatwoot route: other contacts, other inboxes, outgoing messages and private notes are ignored", async () => {
+  const env = makeEnv();
+  await run(env, chatwootPost(cwMessage({ id: 1, sender: { id: 13, additional_attributes: { social_instagram_user_name: "stranger" } } })));
+  await run(env, chatwootPost(cwMessage({ id: 2, inbox: { id: 9 }, conversation: { id: 77, inbox_id: 9 } })));
+  await run(env, chatwootPost(cwMessage({ id: 3, message_type: "outgoing" })));
+  await run(env, chatwootPost(cwMessage({ id: 4, private: true })));
+  await run(env, chatwootPost(cwMessage({ id: 5, event: "conversation_updated" })));
+  assert.equal(calls.length, 0);
+});
+
+test("Chatwoot route: a photo goes to the model as an image, the history keeps only the note", async () => {
+  const env = makeEnv();
+  let seen: unknown;
+  claude = (body) => { seen = body.messages.at(-1)!.content; return claudeSays("அழகா இருக்கு டா!"); };
+  await run(env, chatwootPost(cwMessage({ content: "", attachments: [{ file_type: "image", data_url: "https://cdn.example/p.jpg" }] })));
+  const blocks = seen as { type: string; source?: { media_type: string } }[];
+  assert.deepEqual(blocks.map((b) => b.type), ["image", "text"]);
+  assert.equal(blocks[0].source!.media_type, "image/jpeg");
+  const history = (await env.KV.get("history:cw:12", { type: "json" })) as { content: string }[];
+  assert.equal(history[0].content, "[sent a photo]");
+});
+
+test("Chatwoot route: a photo the model rejects is answered from the text note, not the fallback line", async () => {
+  const env = makeEnv();
+  const attempts: string[][] = [];
+  claude = (body) => {
+    const last = body.messages.at(-1)!.content;
+    const types = Array.isArray(last) ? (last as { type: string }[]).map((b) => b.type) : ["string"];
+    attempts.push(types);
+    return types.includes("image")
+      ? Response.json({ type: "error", error: { type: "invalid_request_error", message: "Could not process image" } }, { status: 400 })
+      : claudeSays("என்ன அனுப்பின டா?");
+  };
+  await run(env, chatwootPost(cwMessage({ content: "paaru", attachments: [{ file_type: "image", data_url: "https://cdn.example/p.jpg" }] })));
+  assert.equal(attempts.length, 2);
+  assert.ok(attempts[0].includes("image"));
+  assert.ok(!attempts[1].includes("image"));
+  assert.equal((calledTo("https://api.elevenlabs.io/")[0].body as { text: string }).text, "என்ன அனுப்பின டா?");
+});
+
+test("Chatwoot route: a photo link that is not https is never fetched", async () => {
+  const env = makeEnv();
+  await run(env, chatwootPost(cwMessage({ attachments: [{ file_type: "image", data_url: "http://169.254.169.254/latest/meta-data" }] })));
+  assert.equal(calls.filter((c) => c.url.includes("169.254")).length, 0);
+  assert.equal(calledTo("https://api.elevenlabs.io/").length, 1); // still replies, from the text note
+});
+
+// ---- pipeline ------------------------------------------------------------------
+
+test("when Claude is down the fallback line is spoken and the history is left alone", async () => {
+  const env = makeEnv();
+  claude = () => new Response("upstream down", { status: 400 });
+  await run(env, chatwootPost(cwMessage()));
+  assert.equal((calledTo("https://api.elevenlabs.io/")[0].body as { text: string }).text, "say again?");
+  assert.equal(await env.KV.get("history:cw:12"), null);
+});
+
+test("when the day's budget is nearly spent the sign-off is spoken once, then silence", async () => {
+  const env = makeEnv({ DAILY_CREDIT_LIMIT: "100", DAILY_CREDIT_MAX: "100" });
+  await run(env, chatwootPost(cwMessage({ id: 1 })));
+  assert.equal((calledTo("https://api.elevenlabs.io/")[0].body as { text: string }).text, "bye for today");
+  assert.equal(calls.filter((c) => isClaude(c.url)).length, 0);
+  await run(env, chatwootPost(cwMessage({ id: 2 })));
+  assert.equal(calledTo("https://api.elevenlabs.io/").length, 1);
+});
+
+test("a cooldown suppresses a second reply inside the window", async () => {
+  const env = makeEnv({ REPLY_COOLDOWN_MINUTES: "60" });
+  await run(env, chatwootPost(cwMessage({ id: 1 })));
+  await run(env, chatwootPost(cwMessage({ id: 2 })));
+  assert.equal(calledTo("https://api.elevenlabs.io/").length, 1);
+});
+
+// ---- /health -------------------------------------------------------------------
+
+test("/health is 200 when a route can reply, and checks each token once per cache window", async () => {
+  const env = makeEnv();
+  const first = await run(env, get("/health"));
+  assert.equal(first.status, 200);
+  const body = (await first.json()) as { ok: boolean; routes: Record<string, string>; token: { valid: boolean } };
+  assert.equal(body.ok, true);
+  assert.deepEqual(body.routes, { meta: "replying", chatwoot: "replying" });
+  await run(env, get("/health"));
+  assert.equal(calledTo("https://graph.facebook.com/").length, 1);
+  assert.equal(calledTo("https://chatwoot.example/").length, 1);
+});
+
+test("/health never echoes a secret", async () => {
+  const env = makeEnv();
+  const raw = await (await run(env, get("/health"))).text();
+  for (const secret of ["test-eleven", "test-anthropic", "test-app-secret", "test-verify", "test-page-token", "test-chatwoot", "path-token"]) {
+    assert.ok(!raw.includes(secret), secret);
+  }
+});
+
+test("/health is 503 before anything is configured", async () => {
+  const env = makeEnv({ ELEVENLABS_API_KEY: undefined, ANTHROPIC_API_KEY: undefined });
+  assert.equal((await run(env, get("/health"))).status, 503);
+});
+
+test("/health probes the LLM gateway at most once per minute, however often it is polled", async () => {
+  const env = makeEnv({ ANTHROPIC_BASE_URL: "https://gateway.example" });
+  let probes = 0;
+  const stubbed = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).startsWith("https://gateway.example/health/liveliness")) { probes++; return new Response("ok"); }
+    return stubbed(input, init);
+  }) as typeof fetch;
+  for (let i = 0; i < 5; i++) {
+    const body = (await (await run(env, get("/health"))).json()) as { llm_gateway: { reachable: boolean; via: string } };
+    assert.deepEqual([body.llm_gateway.reachable, body.llm_gateway.via], [true, "internet"]);
+  }
+  assert.equal(probes, 1);
+});
