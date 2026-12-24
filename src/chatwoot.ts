@@ -7,6 +7,7 @@
 // reply through Chatwoot's API; Chatwoot relays an `audio/*` attachment to
 // Instagram as a voice note (Instagram::BaseSendService#attachment_message_params).
 import { hex } from "./verify.ts";
+import { publicNote, publicFailure } from "./health.ts";
 
 // ---- webhook payload (only the fields used) ---------------------------------
 export interface ChatwootContact {
@@ -179,9 +180,13 @@ export async function chatwootTokenCheck(env: ChatwootEnv): Promise<{ valid: boo
       headers: { api_access_token: env.CHATWOOT_API_TOKEN! },
       signal: AbortSignal.timeout(8000), // /health must answer even when Chatwoot hangs
     });
-    return res.ok ? { valid: true } : { valid: false, note: `${res.status} ${(await res.text()).slice(0, 200)}` };
+    if (res.ok) return { valid: true };
+    const body = (await res.text()).slice(0, 300);
+    console.warn(`token check: chatwoot ${res.status}: ${body}`);
+    return { valid: false, note: publicNote(res.status, body) };
   } catch (e) {
-    return { valid: false, note: (e as Error).message };
+    console.warn("token check: chatwoot:", (e as Error).message);
+    return { valid: false, note: publicFailure(e) };
   }
 }
 

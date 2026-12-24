@@ -448,6 +448,26 @@ test("/health never echoes a secret", async () => {
   }
 });
 
+test("/health reports a failed check by status and code, without the upstream's own words", async () => {
+  const env = makeEnv({ ANTHROPIC_BASE_URL: "https://gateway-down.example" });
+  const stub = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url.startsWith("https://graph.facebook.com/")) return Response.json({ error: { message: "Error validating access token for user 1000123 on app 555", type: "OAuthException", code: 190, error_subcode: 460, fbtrace_id: "AbCdEf123" } }, { status: 400 });
+    if (url.startsWith("https://chatwoot.example/")) return new Response("<html>nginx at 10.0.0.7 says no</html>", { status: 502 });
+    if (url.startsWith("https://gateway-down.example/")) throw new Error("connect ECONNREFUSED 192.168.0.121:443");
+    return stub(input, init);
+  }) as typeof fetch;
+  const res = await run(env, get("/health"));
+  const raw = await res.text();
+  const body = JSON.parse(raw) as { token: { valid: boolean; note: string }; chatwoot_token: { note: string }; llm_gateway: { reachable: boolean; error: string } };
+  assert.equal(res.status, 503);
+  assert.equal(body.token.note, "HTTP 400 OAuthException code 190 subcode 460");
+  assert.equal(body.chatwoot_token.note, "HTTP 502");
+  assert.deepEqual([body.llm_gateway.reachable, body.llm_gateway.error], [false, "unreachable"]);
+  for (const leaked of ["1000123", "AbCdEf123", "10.0.0.7", "192.168", "nginx"]) assert.ok(!raw.includes(leaked), leaked);
+});
+
 test("/health is 503 before anything is configured", async () => {
   const env = makeEnv({ ELEVENLABS_API_KEY: undefined, ANTHROPIC_API_KEY: undefined });
   assert.equal((await run(env, get("/health"))).status, 503);

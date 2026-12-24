@@ -19,6 +19,7 @@ import { pcmToWav } from "./wav.ts";
 import { verifyMetaSignature } from "./verify.ts";
 import { istDate, decideBudget, rollAllowance, intOr, creditsOr0, type AllowanceState } from "./budget.ts";
 import { generateReply, updateProfile } from "./llm.ts";
+import { publicNote, publicFailure } from "./health.ts";
 import {
   type ChatwootEvent, verifyChatwootSignature, safeEqual, isIncomingMessage, contactOf, instagramUsername,
   contactMatches, describeContact, sendChatwootAudio, sendChatwootNote, chatwootTokenCheck,
@@ -453,7 +454,8 @@ async function probeGateway(env: Env): Promise<GatewayStatus> {
     const res = await (env.LITELLM_VPC ? env.LITELLM_VPC.fetch(url, { signal: AbortSignal.timeout(5000) }) : fetch(url, { signal: AbortSignal.timeout(5000) }));
     return { via, reachable: res.ok, status: res.status };
   } catch (e) {
-    return { via, reachable: false, error: (e as Error).message.slice(0, 160) };
+    console.warn("gateway probe:", (e as Error).message);
+    return { via, reachable: false, error: publicFailure(e) };
   }
 }
 
@@ -522,9 +524,13 @@ async function metaTokenCheck(env: Env): Promise<{ valid: boolean; note?: string
       headers: { authorization: `Bearer ${env.IG_ACCESS_TOKEN}` },
       signal: AbortSignal.timeout(UPSTREAM_CHECK_TIMEOUT_MS),
     });
-    return res.ok ? { valid: true } : { valid: false, note: (await res.text()).slice(0, 200) };
+    if (res.ok) return { valid: true };
+    const body = (await res.text()).slice(0, 300);
+    console.warn(`token check: meta ${res.status}: ${body}`);
+    return { valid: false, note: publicNote(res.status, body) };
   } catch (e) {
-    return { valid: false, note: (e as Error).message };
+    console.warn("token check: meta:", (e as Error).message);
+    return { valid: false, note: publicFailure(e) };
   }
 }
 

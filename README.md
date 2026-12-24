@@ -275,8 +275,11 @@ send to Instagram or Chatwoot 12.
 
 **Token validity.** The Page token does not expire, but it can be invalidated
 (see "Why it is shaped this way"). `/health` makes a live call to Meta to check it,
-cached for five minutes in KV, and reports `token.valid` with a `note` carrying
-Meta's error when it is false. If it goes false, repeat 2c and 2d and
+cached for five minutes in KV, and reports `token.valid` with a short `note` when it
+is false: the HTTP status and Meta's error type and codes (`HTTP 400 OAuthException
+code 190`), or `timed out` / `unreachable`. `/health` is public, so the upstream's
+own wording is not repeated there; the full response is in the log, written each
+time the check actually runs (`token check: meta 400: …`). If it goes false, repeat 2c and 2d and
 `wrangler secret put IG_ACCESS_TOKEN` again.
 
 **Logs.** `npm run tail`. Errors from ElevenLabs and the Graph API are logged with the
