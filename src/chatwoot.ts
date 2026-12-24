@@ -7,6 +7,7 @@
 // reply through Chatwoot's API; Chatwoot relays an `audio/*` attachment to
 // Instagram as a voice note (Instagram::BaseSendService#attachment_message_params).
 import { hex } from "./verify.ts";
+import { publicNote, publicFailure } from "./health.ts";
 
 // ---- webhook payload (only the fields used) ---------------------------------
 export interface ChatwootContact {
@@ -128,6 +129,11 @@ export function safeEqual(a: string, b: string): boolean {
 
 // ---- replying through Chatwoot -----------------------------------------------
 
+// The reply runs in waitUntil, which Cloudflare ends 30 seconds after the webhook
+// was acknowledged. A send that hangs must fail (and be logged) well inside that,
+// not be cut off silently.
+export const SEND_TIMEOUT_MS = 12_000;
+
 function messagesUrl(env: ChatwootEnv, conversationId: number): string {
   return `${env.CHATWOOT_BASE_URL.replace(/\/$/, "")}/api/v1/accounts/${env.CHATWOOT_ACCOUNT_ID}/conversations/${conversationId}/messages`;
 }
@@ -149,6 +155,7 @@ export async function sendChatwootAudio(env: ChatwootEnv, conversationId: number
     method: "POST",
     headers: { api_access_token: env.CHATWOOT_API_TOKEN! },
     body: audioForm(wav),
+    signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
   });
   const bodyText = await res.text();
   if (!res.ok) throw new Error(`chatwoot send ${res.status}: ${bodyText.slice(0, 300)}`);
@@ -161,6 +168,7 @@ export async function sendChatwootNote(env: ChatwootEnv, conversationId: number,
     method: "POST",
     headers: { api_access_token: env.CHATWOOT_API_TOKEN!, "content-type": "application/json" },
     body: JSON.stringify({ content, message_type: "outgoing", private: true }),
+    signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
   });
   if (!res.ok) throw new Error(`chatwoot note ${res.status}: ${(await res.text()).slice(0, 300)}`);
 }
@@ -172,9 +180,13 @@ export async function chatwootTokenCheck(env: ChatwootEnv): Promise<{ valid: boo
       headers: { api_access_token: env.CHATWOOT_API_TOKEN! },
       signal: AbortSignal.timeout(8000), // /health must answer even when Chatwoot hangs
     });
-    return res.ok ? { valid: true } : { valid: false, note: `${res.status} ${(await res.text()).slice(0, 200)}` };
+    if (res.ok) return { valid: true };
+    const body = await res.text(); // whole, so publicNote can parse it; only the log is clipped
+    console.warn(`token check: chatwoot ${res.status}: ${body.slice(0, 300)}`);
+    return { valid: false, note: publicNote(res.status, body) };
   } catch (e) {
-    return { valid: false, note: (e as Error).message };
+    console.warn("token check: chatwoot:", (e as Error).message);
+    return { valid: false, note: publicFailure(e) };
   }
 }
 
@@ -198,11 +210,20 @@ export function clipIncoming(text: string): string {
 // The text half of an incoming message: what he typed, plus a note for each
 // attachment. Photos are also sent to the model as images (imagesOf); the note is
 // what stays in the stored history, so memory never carries image data.
-export function describeIncoming(evt: ChatwootEvent): string {
+export function describeIncoming(evt: Pick<ChatwootEvent, "content" | "attachments">): string {
   const typed = clipIncoming(evt.content?.trim() ?? "");
   const notes = (evt.attachments ?? []).slice(0, MAX_ATTACHMENT_NOTES).map((a) => `[sent ${ATTACHMENT_WORDS[a.file_type ?? ""] ?? "an attachment"}]`);
   const text = [...notes, typed].filter(Boolean).join(" ");
   return text || "[sent a message]";
+}
+
+// The Meta route's attachments in the shape the helpers here take, so both routes
+// describe (and see) what was sent the same way. Meta names a reel `reel` or
+// `ig_reel` depending on the API version; the other types already match.
+export interface MetaAttachment { type?: string; payload?: { url?: string } | null }
+export function fromMetaAttachments(list: MetaAttachment[] | undefined): ChatwootAttachment[] {
+  if (!Array.isArray(list)) return [];
+  return list.map((a) => ({ file_type: a?.type === "reel" ? "ig_reel" : a?.type, data_url: a?.payload?.url }));
 }
 
 export const IMAGE_TYPES = ["image/jpeg", "image/png", "image/gif", "image/webp"] as const;
@@ -211,7 +232,7 @@ export type ImageType = (typeof IMAGE_TYPES)[number];
 export const MAX_IMAGE_BYTES = Math.floor((5 * 1024 * 1024 * 3) / 4);
 const MAX_IMAGES = 3;
 
-export function imagesOf(evt: ChatwootEvent): ChatwootAttachment[] {
+export function imagesOf(evt: Pick<ChatwootEvent, "attachments">): ChatwootAttachment[] {
   return (evt.attachments ?? []).filter((a) => a.file_type === "image" && !!a.data_url).slice(0, MAX_IMAGES);
 }
 
@@ -260,19 +281,40 @@ export function isFetchableImageUrl(raw: string | undefined): boolean {
 }
 
 const IMAGE_FETCH_TIMEOUT_MS = 8000;
+const MAX_IMAGE_REDIRECTS = 3;
+
+// GET that follows redirects by hand, so every hop is held to the same rule as
+// the first URL (isFetchableImageUrl). With `redirect: "follow"` only the first
+// URL is checked and a redirect can lead anywhere. Undefined when a hop fails the
+// rule or there are too many.
+async function fetchFollowingHttps(start: string, signal: AbortSignal): Promise<Response | undefined> {
+  let url = start;
+  for (let hop = 0; hop <= MAX_IMAGE_REDIRECTS; hop++) {
+    // Meta's CDN answers a request without a User-Agent with a redirect to an HTML
+    // page, and Workers' fetch sends none by default.
+    const res = await fetch(url, {
+      redirect: "manual",
+      headers: { "user-agent": "Mozilla/5.0 (compatible; ig-voice-reply/1.0; +https://ig-reply.aswincloud.com)" },
+      signal,
+    });
+    const location = res.status >= 300 && res.status < 400 ? res.headers.get("location") : null;
+    if (!location) return res;
+    await res.body?.cancel().catch(() => {});
+    let next: string;
+    try { next = new URL(location, url).href; } catch { return undefined; }
+    if (!isFetchableImageUrl(next)) return undefined;
+    url = next;
+  }
+  return undefined;
+}
 
 // Downloads one photo for the model. Returns undefined (and the reply falls back to
 // the text note) on any failure: expired CDN link, unsupported type, too large.
 export async function fetchImage(a: ChatwootAttachment): Promise<{ media_type: ImageType; data: string } | undefined> {
   try {
     if (!isFetchableImageUrl(a.data_url)) { console.warn("image skipped: not an https url"); return undefined; }
-    // Meta's CDN answers a request without a User-Agent with a redirect to an HTML
-    // page, and Workers' fetch sends none by default.
-    const res = await fetch(a.data_url!, {
-      redirect: "follow",
-      headers: { "user-agent": "Mozilla/5.0 (compatible; ig-voice-reply/1.0; +https://ig-reply.aswincloud.com)" },
-      signal: AbortSignal.timeout(IMAGE_FETCH_TIMEOUT_MS),
-    });
+    const res = await fetchFollowingHttps(a.data_url!, AbortSignal.timeout(IMAGE_FETCH_TIMEOUT_MS));
+    if (!res) { console.warn("image skipped: redirected somewhere that is not https, or too many times"); return undefined; }
     if (!res.ok) { console.warn(`image fetch ${res.status}`); await res.body?.cancel().catch(() => {}); return undefined; }
     const bytes = await readCapped(res, MAX_IMAGE_BYTES);
     if (!bytes) { console.warn(`image too large: over ${MAX_IMAGE_BYTES} bytes`); return undefined; }

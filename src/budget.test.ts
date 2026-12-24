@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { istDate, decideBudget } from "./budget.ts";
-import { rollAllowance } from "./budget.ts";
+import { rollAllowance, intOr, creditsOr0, type AllowanceState } from "./budget.ts";
 
 test("istDate rolls the day over at 18:30 UTC, not midnight UTC", () => {
   assert.equal(istDate(new Date("2026-09-28T18:29:59Z")), "2026-09-28");
@@ -48,4 +48,18 @@ test("overspend never carries a negative balance", () => {
 test("same day returns the stored state unchanged", () => {
   const s = { day: "2026-10-02", available: 2700 };
   assert.equal(rollAllowance(s, 999, "2026-10-02", 1500, 4000), s);
+});
+
+test("numbers that are not numbers fall back instead of becoming NaN", () => {
+  assert.equal(intOr("1500", 7), 1500);
+  assert.equal(intOr("0", 7), 0);
+  for (const bad of ["", "lots", undefined, null]) assert.equal(intOr(bad, 7), 7);
+  assert.equal(creditsOr0("12.5"), 12.5);
+  for (const bad of [null, "", "x", "-3", "Infinity"]) assert.equal(creditsOr0(bad), 0);
+});
+
+test("a stored balance that is not a number starts again from one day's allowance", () => {
+  const broken = { day: "2026-07-25", available: null } as unknown as AllowanceState;
+  assert.deepEqual(rollAllowance(broken, 0, "2026-07-26", 1500, 4000), { day: "2026-07-26", available: 1500 });
+  assert.deepEqual(rollAllowance({ day: "2026-07-25", available: 1500 }, NaN, "2026-07-26", 1500, 4000), { day: "2026-07-26", available: 3000 });
 });

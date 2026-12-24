@@ -17,12 +17,13 @@
 import type Anthropic from "@anthropic-ai/sdk";
 import { pcmToWav } from "./wav.ts";
 import { verifyMetaSignature } from "./verify.ts";
-import { istDate, decideBudget, rollAllowance, type AllowanceState } from "./budget.ts";
+import { istDate, decideBudget, rollAllowance, intOr, creditsOr0, type AllowanceState } from "./budget.ts";
 import { generateReply, updateProfile } from "./llm.ts";
+import { publicNote, publicFailure } from "./health.ts";
 import {
   type ChatwootEvent, verifyChatwootSignature, safeEqual, isIncomingMessage, contactOf, instagramUsername,
   contactMatches, describeContact, sendChatwootAudio, sendChatwootNote, chatwootTokenCheck,
-  describeIncoming, imagesOf, fetchImage, readCapped, clipIncoming,
+  describeIncoming, imagesOf, fetchImage, readCapped, fromMetaAttachments, type MetaAttachment, SEND_TIMEOUT_MS,
 } from "./chatwoot.ts";
 
 interface Env {
@@ -66,7 +67,7 @@ const PCM_RATE = 24000; // must match output_format=pcm_24000 below
 const AUDIO_TTL_S = 300; // Instagram fetches within seconds; 5 min is generous
 const SEEN_TTL_S = 600; // deliveries get retried; dedupe on message id
 const TOKEN_CHECK_TTL_S = 300; // /health re-validates tokens at most this often
-const VERSION = "0.7.4";
+const VERSION = "0.8.0";
 const HISTORY_TURNS = 30; // messages kept per person for context
 // History and the long-term profile are kept indefinitely (no KV expiry): the friend
 // may not write for weeks. History is bounded by HISTORY_TURNS instead.
@@ -76,13 +77,15 @@ const CHATWOOT_PREFIX = "/chatwoot/";
 const MAX_BODY_BYTES = 1024 * 1024; // webhook deliveries are a few KB; refuse anything far larger unread
 const GATEWAY_CHECK_TTL_MS = 60_000; // /health probes the LLM gateway at most this often per isolate
 const UPSTREAM_CHECK_TIMEOUT_MS = 8000; // a hung upstream must not hang /health
+const TTS_TIMEOUT_MS = 15_000; // the reply has 30 s in waitUntil; a hung TTS call must fail inside it
+const DEFAULT_DAILY_CREDITS = 1500; // used when DAILY_CREDIT_LIMIT is set but is not a number
 
 // ---- Meta webhook payload (only the fields used) ----------------------------
 interface MessagingEvent {
   sender?: { id: string };
   recipient?: { id: string };
   timestamp?: number;
-  message?: { mid?: string; text?: string; is_echo?: boolean };
+  message?: { mid?: string; text?: string; is_echo?: boolean; is_deleted?: boolean; attachments?: MetaAttachment[] };
 }
 interface WebhookBody {
   object?: string;
@@ -178,10 +181,10 @@ async function health(env: Env): Promise<Response> {
   const today = istDate();
   const usage = {
     date: today,
-    credits_used: Number((await env.KV.get(`usage:${today}`)) ?? 0),
+    credits_used: creditsOr0(await env.KV.get(`usage:${today}`)),
     limit: await todaysAllowance(env, today), // today's allowance incl. carry-forward
-    daily: parseInt(env.DAILY_CREDIT_LIMIT || "0", 10),
-    max: parseInt(env.DAILY_CREDIT_MAX || env.DAILY_CREDIT_LIMIT || "0", 10),
+    daily: dailyCredits(env),
+    max: maxCredits(env),
     signoff_sent: !!(await env.KV.get(`signoff:${today}`)),
   };
   const notConfigured = { valid: null as boolean | null, checked_at: null as string | null, note: "not configured" };
@@ -231,6 +234,10 @@ async function handleEvent(evt: MessagingEvent, env: Env): Promise<void> {
     }
     return;
   }
+  // He unsent a message: Meta reports that as a message with is_deleted and no
+  // text. There is nothing to answer, and answering would be a voice note out of
+  // nowhere.
+  if (msg.is_deleted) return;
   const from = evt.sender?.id;
   if (!from) return;
 
@@ -248,12 +255,17 @@ async function handleEvent(evt: MessagingEvent, env: Env): Promise<void> {
   }
   if (msg.mid && !(await firstSighting(env, `seen:${msg.mid}`))) return;
 
-  await replyTo(env, { key: from, label: `igsid ${from}` }, clipIncoming(msg.text?.trim() ?? "") || "[sent an attachment]", async (wav) => {
+  // Same treatment as the Chatwoot route: each attachment becomes a note the
+  // model can read ("[sent a reel]"), and photos are shown to it for this turn.
+  const sent = { content: msg.text, attachments: fromMetaAttachments(msg.attachments) };
+  const images = (await Promise.all(imagesOf(sent).map(fetchImage))).filter((x) => x !== undefined);
+  if (images.length) console.log(`images: ${images.length} attached for the model`);
+  await replyTo(env, { key: from, label: `igsid ${from}` }, describeIncoming(sent), async (wav) => {
     // Instagram fetches the audio from us, so park it in KV briefly.
     const key = crypto.randomUUID();
     await env.KV.put(`audio:${key}`, wav, { expirationTtl: AUDIO_TTL_S });
     await sendAudio(env, from, `${env.PUBLIC_ORIGIN}/audio/${key}`);
-  });
+  }, images);
 }
 
 // ---- Chatwoot route ----------------------------------------------------------
@@ -308,7 +320,7 @@ type Deliver = (wav: ArrayBuffer, said: string, kind: string) => Promise<void>;
 type ImageBlock = { media_type: "image/jpeg" | "image/png" | "image/gif" | "image/webp"; data: string };
 
 async function replyTo(env: Env, person: Person, incoming: string, deliver: Deliver, images: ImageBlock[] = []): Promise<void> {
-  const cooldownMin = parseInt(env.REPLY_COOLDOWN_MINUTES || "0", 10);
+  const cooldownMin = intOr(env.REPLY_COOLDOWN_MINUTES, 0);
   const lastKey = `last_reply:${person.key}`;
   if (cooldownMin > 0) {
     const last = await env.KV.get(lastKey);
@@ -317,7 +329,7 @@ async function replyTo(env: Env, person: Person, incoming: string, deliver: Deli
 
   // ---- daily credit budget -------------------------------------------------
   const today = istDate();
-  const used = Number((await env.KV.get(`usage:${today}`)) ?? 0);
+  const used = creditsOr0(await env.KV.get(`usage:${today}`));
   const limit = await todaysAllowance(env, today);
   const maxChars = parseInt(env.MAX_REPLY_CHARS || "160", 10) || 160; // a typo in the var must not disable the cap
   const signoffSent = !!(await env.KV.get(`signoff:${today}`));
@@ -353,7 +365,10 @@ async function replyTo(env: Env, person: Person, incoming: string, deliver: Deli
   // ElevenLabs has charged for this the moment TTS returns, so record it now,
   // before the send. A failed send must not leave the day's budget
   // under-reporting what was actually spent.
-  const nowUsed = used + cost;
+  // Read the counter again rather than adding to the value from before the model
+  // and TTS calls: he often sends two or three messages in a row, those replies
+  // overlap, and each would otherwise overwrite the other's spend with its own.
+  const nowUsed = creditsOr0(await env.KV.get(`usage:${today}`)) + cost;
   await env.KV.put(`usage:${today}`, String(nowUsed), { expirationTtl: USAGE_TTL_S });
   if (kind === "signoff") await env.KV.put(`signoff:${today}`, "1", { expirationTtl: USAGE_TTL_S });
 
@@ -362,12 +377,23 @@ async function replyTo(env: Env, person: Person, incoming: string, deliver: Deli
 
   // ---- bookkeeping that only makes sense once the friend actually got it ----
   if (kind === "reply" || kind === "refusal") {
-    history.push({ role: "assistant", content: said });
-    history = history.slice(-HISTORY_TURNS);
+    // Append to the history as it is now, not as it was several seconds ago when
+    // this reply was started: a reply to another of his messages may have been
+    // stored in between, and writing the old copy back would erase that turn.
+    const latest = ((await env.KV.get(histKey, { type: "json" })) as Anthropic.MessageParam[] | null) ?? [];
+    history = [...latest, { role: "user" as const, content: incoming }, { role: "assistant" as const, content: said }].slice(-HISTORY_TURNS);
     await env.KV.put(histKey, JSON.stringify(history));
-    // Every PROFILE_EVERY messages, fold what he revealed into the long-term profile.
+  }
+  if (cooldownMin > 0) await env.KV.put(lastKey, String(Date.now()), { expirationTtl: cooldownMin * 60 + 60 });
+  console.log(`replied (${kind}) to ${person.label}: ${said.length} chars = ${cost} credits, ${wav.byteLength} bytes audio, ${nowUsed}/${limit} credits today`);
+
+  // Last, because it is a second model call and the slowest step: if the Worker
+  // runs out of time here, everything above is already recorded, and the count is
+  // still due, so the next message tries again.
+  // Every PROFILE_EVERY messages, fold what he revealed into the long-term profile.
+  if (kind === "reply" || kind === "refusal") {
     const countKey = `profile_count:${person.key}`;
-    const count = Number((await env.KV.get(countKey)) ?? 0) + 1;
+    const count = creditsOr0(await env.KV.get(countKey)) + 1;
     if (count >= PROFILE_EVERY) {
       const profileKey = `profile:${person.key}`;
       const updated = await updateProfile(env, (await env.KV.get(profileKey)) ?? "", history);
@@ -377,18 +403,34 @@ async function replyTo(env: Env, person: Person, incoming: string, deliver: Deli
       await env.KV.put(countKey, String(count));
     }
   }
-  if (cooldownMin > 0) await env.KV.put(lastKey, String(Date.now()), { expirationTtl: cooldownMin * 60 + 60 });
-  console.log(`replied (${kind}) to ${person.label}: ${said.length} chars = ${cost} credits, ${wav.byteLength} bytes audio, ${nowUsed}/${limit} credits today`);
+}
+
+// Credits added per day. Unset, empty or 0 disables the budget, as documented. A
+// value that is set but is not a number is a typo, and a typo must not switch the
+// spending limit off: the default applies instead.
+function dailyCredits(env: Env): number {
+  if (!env.DAILY_CREDIT_LIMIT?.trim()) return 0;
+  const n = intOr(env.DAILY_CREDIT_LIMIT, NaN);
+  if (Number.isFinite(n)) return n;
+  console.warn(`DAILY_CREDIT_LIMIT is not a number; using ${DEFAULT_DAILY_CREDITS}`);
+  return DEFAULT_DAILY_CREDITS;
+}
+
+// The cap on the carried-forward balance. Without a usable value it is one day's worth.
+function maxCredits(env: Env): number {
+  const daily = dailyCredits(env);
+  const n = intOr(env.DAILY_CREDIT_MAX, daily);
+  return n > 0 ? n : daily;
 }
 
 // Today's allowance: the daily credits plus whatever went unspent before, capped.
 async function todaysAllowance(env: Env, today: string): Promise<number> {
-  const daily = parseInt(env.DAILY_CREDIT_LIMIT || "0", 10);
+  const daily = dailyCredits(env);
   if (daily <= 0) return 0;
-  const max = parseInt(env.DAILY_CREDIT_MAX || String(daily), 10);
+  const max = maxCredits(env);
   const prev = (await env.KV.get("allowance", { type: "json" })) as AllowanceState | null;
-  if (prev?.day === today) return prev.available;
-  const prevUsed = prev ? Number((await env.KV.get(`usage:${prev.day}`)) ?? 0) : 0;
+  if (prev?.day === today && Number.isFinite(prev.available) && prev.available > 0) return prev.available;
+  const prevUsed = prev && typeof prev.day === "string" ? creditsOr0(await env.KV.get(`usage:${prev.day}`)) : 0;
   const next = rollAllowance(prev, prevUsed, today, daily, max);
   await env.KV.put("allowance", JSON.stringify(next));
   return next.available;
@@ -418,7 +460,8 @@ async function probeGateway(env: Env): Promise<GatewayStatus> {
     const res = await (env.LITELLM_VPC ? env.LITELLM_VPC.fetch(url, { signal: AbortSignal.timeout(5000) }) : fetch(url, { signal: AbortSignal.timeout(5000) }));
     return { via, reachable: res.ok, status: res.status };
   } catch (e) {
-    return { via, reachable: false, error: (e as Error).message.slice(0, 160) };
+    console.warn("gateway probe:", (e as Error).message);
+    return { via, reachable: false, error: publicFailure(e) };
   }
 }
 
@@ -440,6 +483,7 @@ async function tts(env: Env, textToSpeak: string): Promise<{ pcm: ArrayBuffer; c
       method: "POST",
       headers: { "xi-api-key": env.ELEVENLABS_API_KEY!, "content-type": "application/json" },
       body: JSON.stringify({ text: textToSpeak, model_id: env.ELEVENLABS_MODEL_ID }),
+      signal: AbortSignal.timeout(TTS_TIMEOUT_MS),
     },
   );
   if (!res.ok) throw new Error(`elevenlabs ${res.status}: ${(await res.text()).slice(0, 300)}`);
@@ -456,6 +500,7 @@ async function sendAudio(env: Env, to: string, audioUrl: string): Promise<void> 
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${env.IG_ACCESS_TOKEN}` },
     body: JSON.stringify({ recipient: { id: to }, message: { attachment: { type: "audio", payload: { url: audioUrl } } } }),
+    signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
   });
   const bodyText = await res.text();
   if (!res.ok) throw new Error(`graph send ${res.status}: ${bodyText.slice(0, 300)}`);
@@ -485,9 +530,13 @@ async function metaTokenCheck(env: Env): Promise<{ valid: boolean; note?: string
       headers: { authorization: `Bearer ${env.IG_ACCESS_TOKEN}` },
       signal: AbortSignal.timeout(UPSTREAM_CHECK_TIMEOUT_MS),
     });
-    return res.ok ? { valid: true } : { valid: false, note: (await res.text()).slice(0, 200) };
+    if (res.ok) return { valid: true };
+    const body = await res.text(); // whole, so publicNote can parse it; only the log is clipped
+    console.warn(`token check: meta ${res.status}: ${body.slice(0, 300)}`);
+    return { valid: false, note: publicNote(res.status, body) };
   } catch (e) {
-    return { valid: false, note: (e as Error).message };
+    console.warn("token check: meta:", (e as Error).message);
+    return { valid: false, note: publicFailure(e) };
   }
 }
 

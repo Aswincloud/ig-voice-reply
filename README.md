@@ -263,13 +263,23 @@ polling it often costs nothing upstream, and a hung upstream cannot hang it.
 
 **Limits.** Webhook bodies over 1 MB are refused with `413` before they are parsed.
 A message longer than 2000 characters is clipped before it reaches Claude or the
-stored history. Photos are fetched over `https` only, with a timeout, and the
-download is abandoned once it passes the size Claude accepts.
+stored history. Photos are fetched over `https` only (a redirect is followed only
+to another `https` address, three at most), with a timeout, and the download is
+abandoned once it passes the size Claude accepts.
+
+**Time.** The reply is produced after the webhook has been acknowledged, and
+Cloudflare allows that work 30 seconds. Each step is bounded so a hung upstream
+fails with a log line inside that window instead of being cut off silently: Claude
+gets 18 seconds in total, after which `FALLBACK_TEXT` is spoken; ElevenLabs 15; the
+send to Instagram or Chatwoot 12.
 
 **Token validity.** The Page token does not expire, but it can be invalidated
 (see "Why it is shaped this way"). `/health` makes a live call to Meta to check it,
-cached for five minutes in KV, and reports `token.valid` with a `note` carrying
-Meta's error when it is false. If it goes false, repeat 2c and 2d and
+cached for five minutes in KV, and reports `token.valid` with a short `note` when it
+is false: the HTTP status and Meta's error type and codes (`HTTP 400 OAuthException
+code 190`), or `timed out` / `unreachable`. `/health` is public, so the upstream's
+own wording is not repeated there; the full response is in the log, written each
+time the check actually runs (`token check: meta 400: …`). If it goes false, repeat 2c and 2d and
 `wrangler secret put IG_ACCESS_TOKEN` again.
 
 **Logs.** `npm run tail`. Errors from ElevenLabs and the Graph API are logged with the
@@ -309,9 +319,11 @@ is plain text and a change is a reviewable commit.
 The last `30` messages per person are kept in KV, with no expiry, so replies follow
 the conversation even after a quiet few weeks. Every tenth message Claude also folds
 what the friend has said about himself into a short long-term profile (at most 1500
-characters, `profile:<person>` in KV) that goes into every later prompt. Photos sent
-through the Chatwoot route are shown to Claude for that one turn; the history keeps
-only a `[sent a photo]` note. If Claude cannot process a photo, the reply is written
+characters, `profile:<person>` in KV) that goes into every later prompt. Photos, on
+either route, are shown to Claude for that one turn; the history keeps only a
+`[sent a photo]` note. Reels, voice messages, stories and other attachments become a
+note of the same kind (`[sent a reel]`), so she can ask about them. A message he
+unsends is not answered. If Claude cannot process a photo, the reply is written
 from that note instead. If Claude declines a topic, `REFUSAL_TEXT` is spoken instead (a light
 deflection, which is the intended outcome for 18+ content, so no fallback model is
 configured). If Claude is unreachable, `FALLBACK_TEXT` is spoken so the friend still
@@ -333,8 +345,14 @@ stays quiet until the next day. `0` disables the budget. `/health` shows
 `usage_today`: `credits_used`, and `limit`, today's allowance including what was
 carried forward.
 
-Two messages arriving in the same second can both read the old counter; the budget
-is a guard rail, not an accounting system.
+A budget var that is set but is not a number does not switch the budget off:
+`DAILY_CREDIT_LIMIT` falls back to `1500` (with a warning in the tail) and
+`DAILY_CREDIT_MAX` to one day's worth. Only an empty value or `0` disables it.
+
+The counter and the history are read again just before they are written, so
+replies that overlap (he sends two or three messages in a row) no longer overwrite
+each other's spend or turns. Two writes landing in the same instant still can: KV
+has no transactions, and the budget is a guard rail, not an accounting system.
 
 ## Not here, on purpose
 
