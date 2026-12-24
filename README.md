@@ -236,7 +236,7 @@ Non-secret settings live in `wrangler.jsonc` under `vars`.
 
 | var | default | meaning |
 |---|---|---|
-| `ANTHROPIC_MODEL` | `claude-opus-5-6` | writes the reply |
+| `ANTHROPIC_MODEL` | `claude-opus-latest` | writes the reply |
 | `MAX_REPLY_CHARS` | `180` | hard cap on a spoken reply; trimmed at a sentence end |
 | `DAILY_CREDIT_LIMIT` | `1500` | ElevenLabs credits added per IST day; `0` disables |
 | `DAILY_CREDIT_MAX` | `4000` | unused credits carry forward to later days; the balance never exceeds this |
