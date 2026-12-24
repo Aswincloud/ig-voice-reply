@@ -19,13 +19,21 @@ export interface LlmEnv {
   FALLBACK_TEXT: string;
 }
 
+// The reply is written inside waitUntil, which Cloudflare ends 30 seconds after
+// the webhook was acknowledged, and speaking and sending it still have to fit in
+// what is left. The SDK's own default is ten minutes per attempt, with retries:
+// a gateway that hangs would use up the whole window and the friend would hear
+// nothing, not even the fallback line. This bounds all attempts together.
+export const REPLY_DEADLINE_MS = 18_000;
+
 // Generates the next line from the conversation so far. Returns a fixed
 // deflection when Claude declines (that is the desired outcome for 18+ content,
 // which is why no fallback model is configured here), and a fixed fallback line
 // when the API is unavailable, so the friend still hears something.
-export async function generateReply(env: LlmEnv, history: Anthropic.MessageParam[], maxChars: number, profile = ""): Promise<{ text: string; kind: ReplyKind }> {
+export async function generateReply(env: LlmEnv, history: Anthropic.MessageParam[], maxChars: number, profile = "", deadlineMs = REPLY_DEADLINE_MS): Promise<{ text: string; kind: ReplyKind }> {
   if (!env.ANTHROPIC_API_KEY) return { text: env.FALLBACK_TEXT, kind: "fallback" };
   const client = makeClient(env);
+  const signal = AbortSignal.timeout(deadlineMs);
   const ask = (messages: Anthropic.MessageParam[]) => client.messages.create({
     model: env.ANTHROPIC_MODEL,
     // Room for adaptive thinking plus the reply. The spoken text is capped separately
@@ -35,7 +43,7 @@ export async function generateReply(env: LlmEnv, history: Anthropic.MessageParam
     output_config: { effort: "low" },
     system: profile ? `${SYSTEM_PROMPT}\n\nWhat you already know about him from earlier conversations (use it naturally, do not recite it, and do not ask again about things listed here):\n${profile}` : SYSTEM_PROMPT,
     messages,
-  });
+  }, { signal });
   try {
     let response: Anthropic.Message;
     try {
@@ -57,7 +65,8 @@ export async function generateReply(env: LlmEnv, history: Anthropic.MessageParam
     if (text.length > maxChars) text = trimToSentence(text, maxChars);
     return { text, kind: "reply" };
   } catch (e) {
-    if (e instanceof Anthropic.RateLimitError) console.error("claude: rate limited");
+    if (signal.aborted) console.error(`claude: no answer within ${deadlineMs} ms`);
+    else if (e instanceof Anthropic.RateLimitError) console.error("claude: rate limited");
     else if (e instanceof Anthropic.AuthenticationError) console.error("claude: bad API key");
     else if (e instanceof Anthropic.APIError) console.error(`claude: api error ${e.status}: ${e.message}`);
     else console.error("claude: request failed:", (e as Error).message);
@@ -109,7 +118,7 @@ export async function updateProfile(env: LlmEnv, profile: string, recent: Anthro
       output_config: { effort: "low" },
       system: `You maintain a short memory file about one person, Raagul, from his chats with Yazhini. Merge the existing notes with anything new he revealed about himself in the recent chat: likes and dislikes, food, films, music, family, friends, home town, memories, plans, feelings, things he asked her to remember, running jokes, and topics already asked about. Keep facts he stated; do not invent or guess. Drop nothing still true; replace anything he corrected. Output only the updated notes as short English bullet lines, at most ${PROFILE_MAX_CHARS} characters in total.`,
       messages: [{ role: "user", content: `EXISTING NOTES:\n${profile || "(none yet)"}\n\nRECENT CHAT:\n${transcript}` }],
-    });
+    }, { signal: AbortSignal.timeout(REPLY_DEADLINE_MS) });
     const text = r.content.filter((b): b is Anthropic.TextBlock => b.type === "text").map((b) => b.text).join("").trim();
     return text ? text.slice(0, PROFILE_MAX_CHARS) : undefined;
   } catch (e) {

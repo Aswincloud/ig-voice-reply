@@ -61,3 +61,17 @@ test("withoutImages drops image blocks and keeps the text of each turn", () => {
   assert.deepEqual(withoutImages([{ role: "user", content: [img] }]), [{ role: "user", content: "[sent a photo]" }]);
   assert.equal(hasImages(turns.slice(0, 2)), false);
 });
+
+test("a gateway that never answers costs the deadline, not the whole reply window", async () => {
+  let attempts = 0;
+  const vpc = { fetch: (_input: RequestInfo | URL, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+    attempts++;
+    init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+  }) };
+  const started = Date.now();
+  const r = await generateReply({ ANTHROPIC_API_KEY: "k", ANTHROPIC_BASE_URL: "https://litellm.aswincloud.com", ANTHROPIC_MODEL: "claude-opus-latest",
+    REFUSAL_TEXT: "R", FALLBACK_TEXT: "F", LITELLM_VPC: vpc }, [{ role: "user", content: "hi" }], 180, "", 60);
+  assert.deepEqual(r, { text: "F", kind: "fallback" });
+  assert.equal(attempts, 1); // the deadline covers every attempt; it is not restarted by a retry
+  assert.ok(Date.now() - started < 2000, `took ${Date.now() - started} ms`);
+});

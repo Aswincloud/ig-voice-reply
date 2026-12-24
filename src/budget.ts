@@ -12,6 +12,21 @@ export function istDate(now: Date = new Date()): string {
   return ist.toISOString().slice(0, 10);
 }
 
+// A whole number from a var or a KV value. Anything that is not one (unset, a
+// typo, "1500 credits" is fine, "lots" is not) yields `fallback` instead of NaN:
+// NaN compares false with everything and is stored in KV as null, and a null
+// allowance reads as "no limit".
+export function intOr(raw: string | null | undefined, fallback: number): number {
+  const n = parseInt(raw ?? "", 10);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+// What a `usage:<date>` counter holds; 0 when absent or unreadable.
+export function creditsOr0(raw: string | null | undefined): number {
+  const n = Number(raw ?? 0);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
 export type BudgetDecision =
   | { kind: "reply"; room: number }   // enough left for a normal reply
   | { kind: "signoff" }               // nearing the cap: send the sign-off once, then stop
@@ -40,9 +55,12 @@ export function daysBetween(a: string, b: string): number {
 }
 
 export function rollAllowance(prev: AllowanceState | null, prevUsed: number, today: string, daily: number, max: number): AllowanceState {
-  if (!prev) return { day: today, available: Math.min(max, daily) };
+  // No state yet, or state that is not usable (a balance that is not a number):
+  // start again from one day's allowance.
+  if (!prev || typeof prev.day !== "string" || !Number.isFinite(prev.available)) return { day: today, available: Math.min(max, daily) };
   if (prev.day === today) return prev;
-  const elapsed = Math.max(1, daysBetween(prev.day, today));
-  const carry = Math.max(0, prev.available - prevUsed);
+  const gap = daysBetween(prev.day, today);
+  const elapsed = Number.isFinite(gap) ? Math.max(1, gap) : 1;
+  const carry = Math.max(0, prev.available - (Number.isFinite(prevUsed) ? prevUsed : 0));
   return { day: today, available: Math.min(max, carry + daily * elapsed) };
 }

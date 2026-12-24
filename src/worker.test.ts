@@ -244,6 +244,31 @@ test("Meta route: an absurdly long message is clipped before it reaches the mode
   assert.ok(content.length <= 2001, `stored ${content.length} chars`);
 });
 
+test("Meta route: an unsent message is not answered", async () => {
+  const env = makeEnv();
+  const unsent = dm("999", "", "m-unsent", { is_deleted: true });
+  delete (unsent.entry[0].messaging[0].message as { text?: string }).text;
+  await run(env, metaPost(unsent));
+  assert.equal(calls.length, 0);
+  assert.equal(await env.KV.get("history:999"), null);
+});
+
+test("Meta route: a photo goes to the model as an image, other attachments as a note", async () => {
+  const env = makeEnv();
+  let seen: unknown;
+  claude = (body) => { seen = body.messages.at(-1)!.content; return claudeSays("அழகா இருக்கு டா!"); };
+  await run(env, metaPost(dm("999", "", "m-photo", { attachments: [{ type: "image", payload: { url: "https://cdn.example/p.jpg" } }] })));
+  const blocks = seen as { type: string; text?: string }[];
+  assert.deepEqual(blocks.map((b) => b.type), ["image", "text"]);
+  assert.equal(blocks[1].text, "[sent a photo]");
+
+  await run(env, metaPost(dm("999", "idhu paru", "m-reel", { attachments: [{ type: "reel", payload: { url: "https://cdn.example/r.mp4" } }] })));
+  assert.equal(seen, "[sent a reel] idhu paru");
+  assert.equal(calledTo("https://cdn.example/r.mp4").length, 0); // only photos are downloaded
+  const history = (await env.KV.get("history:999", { type: "json" })) as { content: string }[];
+  assert.deepEqual(history.filter((_, i) => i % 2 === 0).map((m) => m.content), ["[sent a photo]", "[sent a reel] idhu paru"]);
+});
+
 // ---- Chatwoot route ------------------------------------------------------------
 
 test("Chatwoot route: the allowlisted contact gets an audio attachment and a private note", async () => {
@@ -309,6 +334,28 @@ test("Chatwoot route: a photo link that is not https is never fetched", async ()
   assert.equal(calledTo("https://api.elevenlabs.io/").length, 1); // still replies, from the text note
 });
 
+test("Chatwoot route: a photo link that redirects away from https is not followed", async () => {
+  const env = makeEnv();
+  const stub = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url === "https://cdn.example/moved.jpg") { calls.push({ url, method: "GET", headers: new Headers(), body: undefined }); return new Response(null, { status: 302, headers: { location: "http://internal.example/secret" } }); }
+    if (url === "https://cdn.example/hop.jpg") { calls.push({ url, method: "GET", headers: new Headers(), body: undefined }); return new Response(null, { status: 302, headers: { location: "/p.jpg" } }); }
+    return stub(input, init);
+  }) as typeof fetch;
+  let seen: unknown;
+  claude = (body) => { seen = body.messages.at(-1)!.content; return claudeSays("சரி டா!"); };
+
+  await run(env, chatwootPost(cwMessage({ id: 1, content: "", attachments: [{ file_type: "image", data_url: "https://cdn.example/moved.jpg" }] })));
+  assert.equal(calls.filter((c) => c.url.includes("internal.example")).length, 0);
+  assert.equal(seen, "[sent a photo]"); // answered from the note
+
+  // A redirect that stays on https is still followed, so a CDN that moves a file keeps working.
+  await run(env, chatwootPost(cwMessage({ id: 2, content: "", attachments: [{ file_type: "image", data_url: "https://cdn.example/hop.jpg" }] })));
+  assert.equal(calledTo("https://cdn.example/p.jpg").length, 1);
+  assert.deepEqual((seen as unknown as { type: string }[]).map((b) => b.type), ["image", "text"]);
+});
+
 // ---- pipeline ------------------------------------------------------------------
 
 test("when Claude is down the fallback line is spoken and the history is left alone", async () => {
@@ -326,6 +373,50 @@ test("when the day's budget is nearly spent the sign-off is spoken once, then si
   assert.equal(calls.filter((c) => isClaude(c.url)).length, 0);
   await run(env, chatwootPost(cwMessage({ id: 2 })));
   assert.equal(calledTo("https://api.elevenlabs.io/").length, 1);
+});
+
+test("a budget var that is not a number does not switch the budget off", async () => {
+  // The day's credits are already spent; a typo in the cap must not reopen the tap.
+  const env = makeEnv({ DAILY_CREDIT_LIMIT: "100", DAILY_CREDIT_MAX: "lots" });
+  const today = new Date(Date.now() + 5.5 * 3600_000).toISOString().slice(0, 10);
+  await env.KV.put(`usage:${today}`, "100");
+  for (const id of [1, 2, 3]) await run(env, chatwootPost(cwMessage({ id })));
+  assert.equal(calledTo("https://api.elevenlabs.io/").length, 0);
+  assert.equal(((await env.KV.get("allowance", { type: "json" })) as { available: number }).available, 100);
+
+  // A typo in the daily amount falls back to the default instead of to "no limit".
+  const typo = makeEnv({ DAILY_CREDIT_LIMIT: "15oo" });
+  const body = (await (await run(typo, get("/health"))).json()) as { usage_today: { daily: number; limit: number } };
+  assert.equal(body.usage_today.daily, 15);
+  const words = makeEnv({ DAILY_CREDIT_LIMIT: "plenty" });
+  const h = (await (await run(words, get("/health"))).json()) as { usage_today: { daily: number; limit: number } };
+  assert.deepEqual([h.usage_today.daily, h.usage_today.limit], [1500, 1500]);
+});
+
+test("a stored allowance that is not a number is rebuilt, not read as unlimited", async () => {
+  const env = makeEnv({ DAILY_CREDIT_LIMIT: "100", DAILY_CREDIT_MAX: "100" });
+  const today = new Date(Date.now() + 5.5 * 3600_000).toISOString().slice(0, 10);
+  await env.KV.put("allowance", JSON.stringify({ day: today, available: null }));
+  await env.KV.put(`usage:${today}`, "100");
+  await run(env, chatwootPost(cwMessage()));
+  assert.equal(calledTo("https://api.elevenlabs.io/").length, 0);
+});
+
+test("the reply is recorded before the long-term profile is refreshed", async () => {
+  const env = makeEnv({ REPLY_COOLDOWN_MINUTES: "60" });
+  await env.KV.put("profile_count:cw:12", "9");
+  let n = 0;
+  // Second model call is the profile refresh. Check what is already on record when it starts.
+  let recordedFirst = false;
+  claude = () => {
+    if (++n === 2) recordedFirst = env.KV.store.has("last_reply:cw:12") && env.KV.store.has("history:cw:12");
+    return claudeSays(n === 1 ? "வணக்கம் டா!" : "- likes tea");
+  };
+  await run(env, chatwootPost(cwMessage()));
+  assert.equal(n, 2);
+  assert.ok(recordedFirst);
+  assert.equal(await env.KV.get("profile:cw:12"), "- likes tea");
+  assert.equal(await env.KV.get("profile_count:cw:12"), "0");
 });
 
 test("a cooldown suppresses a second reply inside the window", async () => {

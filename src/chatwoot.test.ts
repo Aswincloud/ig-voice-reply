@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
-import { verifyChatwootSignature, safeEqual, isIncomingMessage, contactOf, contactMatches, instagramUsername, audioForm, describeIncoming, imagesOf, sniffImageType, readCapped, isFetchableImageUrl, clipIncoming, MAX_INCOMING_CHARS, type ChatwootEvent } from "./chatwoot.ts";
+import { verifyChatwootSignature, safeEqual, isIncomingMessage, contactOf, contactMatches, instagramUsername, audioForm, describeIncoming, imagesOf, sniffImageType, readCapped, isFetchableImageUrl, clipIncoming, fromMetaAttachments, MAX_INCOMING_CHARS, type ChatwootEvent } from "./chatwoot.ts";
 
 const secret = "whsec_test";
 const body = JSON.stringify({ event: "message_created", id: 1, content: "hi" });
@@ -141,4 +141,13 @@ test("an over-long message is clipped, a normal one is untouched", () => {
   assert.ok(describeIncoming({ content: long }).length <= MAX_INCOMING_CHARS + 1);
   const many = Array.from({ length: 200 }, () => ({ file_type: "image" }));
   assert.equal(describeIncoming({ attachments: many }).split("[sent a photo]").length - 1, 10);
+});
+
+test("Meta attachments are described the same way as Chatwoot's", () => {
+  const list = fromMetaAttachments([{ type: "image", payload: { url: "https://cdn.example/p.jpg" } }, { type: "reel" }, { type: "story_mention", payload: null }, {}]);
+  assert.deepEqual(list.map((a) => a.file_type), ["image", "ig_reel", "story_mention", undefined]);
+  assert.equal(describeIncoming({ content: "paaru", attachments: list }), "[sent a photo] [sent a reel] [sent a story mention] [sent an attachment] paaru");
+  assert.equal(imagesOf({ attachments: list }).length, 1);
+  assert.deepEqual(fromMetaAttachments(undefined), []);
+  assert.deepEqual(fromMetaAttachments("nope" as never), []);
 });
