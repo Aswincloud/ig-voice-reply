@@ -38,7 +38,7 @@ test("when a VPC binding is present, Claude calls go through it", async () => {
     return new Response(JSON.stringify({ id: "m", type: "message", role: "assistant", model: "x", stop_reason: "end_turn", stop_sequence: null,
       usage: { input_tokens: 1, output_tokens: 1 }, content: [{ type: "text", text: "வணக்கம்." }] }), { headers: { "content-type": "application/json" } });
   } };
-  const r = await generateReply({ ANTHROPIC_API_KEY: "k", ANTHROPIC_BASE_URL: "https://litellm.aswincloud.com", ANTHROPIC_MODEL: "claude-opus-5-5",
+  const r = await generateReply({ ANTHROPIC_API_KEY: "k", ANTHROPIC_BASE_URL: "https://litellm.aswincloud.com", ANTHROPIC_MODEL: "claude-opus-latest",
     REFUSAL_TEXT: "R", FALLBACK_TEXT: "F", LITELLM_VPC: vpc }, [{ role: "user", content: "hi" }], 180);
   assert.equal(r.text, "வணக்கம்.");
   assert.equal(seen.length, 1);
