@@ -480,7 +480,7 @@ test("/health reports a failed check by status and code, without the upstream's 
   const stub = globalThis.fetch;
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input instanceof Request ? input.url : input);
-    if (url.startsWith("https://graph.facebook.com/")) return Response.json({ error: { message: "Error validating access token for user 1000123 on app 555", type: "OAuthException", code: 190, error_subcode: 460, fbtrace_id: "AbCdEf123" } }, { status: 400 });
+    if (url.startsWith("https://graph.facebook.com/")) return Response.json({ error: { message: "Error validating access token for user 1000123 on app 555", type: "OAuthException", code: 190, error_subcode: 460, fbtrace_id: "AbCdEf123", error_user_msg: "x".repeat(400) } }, { status: 400 });
     if (url.startsWith("https://chatwoot.example/")) return new Response("<html>nginx at 10.0.0.7 says no</html>", { status: 502 });
     if (url.startsWith("https://gateway-down.example/")) throw new Error("connect ECONNREFUSED 192.168.0.121:443");
     return stub(input, init);

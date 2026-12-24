@@ -181,8 +181,8 @@ export async function chatwootTokenCheck(env: ChatwootEnv): Promise<{ valid: boo
       signal: AbortSignal.timeout(8000), // /health must answer even when Chatwoot hangs
     });
     if (res.ok) return { valid: true };
-    const body = (await res.text()).slice(0, 300);
-    console.warn(`token check: chatwoot ${res.status}: ${body}`);
+    const body = await res.text(); // whole, so publicNote can parse it; only the log is clipped
+    console.warn(`token check: chatwoot ${res.status}: ${body.slice(0, 300)}`);
     return { valid: false, note: publicNote(res.status, body) };
   } catch (e) {
     console.warn("token check: chatwoot:", (e as Error).message);

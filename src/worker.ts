@@ -531,8 +531,8 @@ async function metaTokenCheck(env: Env): Promise<{ valid: boolean; note?: string
       signal: AbortSignal.timeout(UPSTREAM_CHECK_TIMEOUT_MS),
     });
     if (res.ok) return { valid: true };
-    const body = (await res.text()).slice(0, 300);
-    console.warn(`token check: meta ${res.status}: ${body}`);
+    const body = await res.text(); // whole, so publicNote can parse it; only the log is clipped
+    console.warn(`token check: meta ${res.status}: ${body.slice(0, 300)}`);
     return { valid: false, note: publicNote(res.status, body) };
   } catch (e) {
     console.warn("token check: meta:", (e as Error).message);
