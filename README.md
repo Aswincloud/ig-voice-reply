@@ -349,8 +349,10 @@ A budget var that is set but is not a number does not switch the budget off:
 `DAILY_CREDIT_LIMIT` falls back to `1500` (with a warning in the tail) and
 `DAILY_CREDIT_MAX` to one day's worth. Only an empty value or `0` disables it.
 
-Two messages arriving in the same second can both read the old counter; the budget
-is a guard rail, not an accounting system.
+The counter and the history are read again just before they are written, so
+replies that overlap (he sends two or three messages in a row) no longer overwrite
+each other's spend or turns. Two writes landing in the same instant still can: KV
+has no transactions, and the budget is a guard rail, not an accounting system.
 
 ## Not here, on purpose
 

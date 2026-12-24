@@ -365,7 +365,10 @@ async function replyTo(env: Env, person: Person, incoming: string, deliver: Deli
   // ElevenLabs has charged for this the moment TTS returns, so record it now,
   // before the send. A failed send must not leave the day's budget
   // under-reporting what was actually spent.
-  const nowUsed = used + cost;
+  // Read the counter again rather than adding to the value from before the model
+  // and TTS calls: he often sends two or three messages in a row, those replies
+  // overlap, and each would otherwise overwrite the other's spend with its own.
+  const nowUsed = creditsOr0(await env.KV.get(`usage:${today}`)) + cost;
   await env.KV.put(`usage:${today}`, String(nowUsed), { expirationTtl: USAGE_TTL_S });
   if (kind === "signoff") await env.KV.put(`signoff:${today}`, "1", { expirationTtl: USAGE_TTL_S });
 
@@ -374,8 +377,11 @@ async function replyTo(env: Env, person: Person, incoming: string, deliver: Deli
 
   // ---- bookkeeping that only makes sense once the friend actually got it ----
   if (kind === "reply" || kind === "refusal") {
-    history.push({ role: "assistant", content: said });
-    history = history.slice(-HISTORY_TURNS);
+    // Append to the history as it is now, not as it was several seconds ago when
+    // this reply was started: a reply to another of his messages may have been
+    // stored in between, and writing the old copy back would erase that turn.
+    const latest = ((await env.KV.get(histKey, { type: "json" })) as Anthropic.MessageParam[] | null) ?? [];
+    history = [...latest, { role: "user" as const, content: incoming }, { role: "assistant" as const, content: said }].slice(-HISTORY_TURNS);
     await env.KV.put(histKey, JSON.stringify(history));
   }
   if (cooldownMin > 0) await env.KV.put(lastKey, String(Date.now()), { expirationTtl: cooldownMin * 60 + 60 });

@@ -419,6 +419,33 @@ test("the reply is recorded before the long-term profile is refreshed", async ()
   assert.equal(await env.KV.get("profile_count:cw:12"), "0");
 });
 
+test("two messages in a row: both turns are kept and both replies are counted", async () => {
+  const env = makeEnv();
+  // The replies overlap: the second is started (and has read the history and the
+  // usage counter) before the first is stored, and finishes after it.
+  let started = 0;
+  let secondStarted!: () => void;
+  let firstStored!: () => void;
+  const second = new Promise<void>((r) => { secondStarted = r; });
+  const first = new Promise<void>((r) => { firstStored = r; });
+  const stub = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (isClaude(String(input instanceof Request ? input.url : input))) {
+      if (++started === 1) await second; else { secondStarted(); await first; }
+    }
+    return stub(input, init);
+  }) as typeof fetch;
+  claude = (body) => claudeSays(`reply to ${body.messages.at(-1)!.content}`);
+
+  const one = run(env, chatwootPost(cwMessage({ id: 1, content: "one" }))).then(firstStored);
+  const two = run(env, chatwootPost(cwMessage({ id: 2, content: "two" })));
+  await Promise.all([one, two]);
+  const history = (await env.KV.get("history:cw:12", { type: "json" })) as { role: string; content: string }[];
+  assert.deepEqual(history.map((m) => m.content), ["one", "reply to one", "two", "reply to two"]);
+  const today = new Date(Date.now() + 5.5 * 3600_000).toISOString().slice(0, 10);
+  assert.equal(await env.KV.get(`usage:${today}`), "24"); // 12 credits each, neither overwritten
+});
+
 test("a cooldown suppresses a second reply inside the window", async () => {
   const env = makeEnv({ REPLY_COOLDOWN_MINUTES: "60" });
   await run(env, chatwootPost(cwMessage({ id: 1 })));
