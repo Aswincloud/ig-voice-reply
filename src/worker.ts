@@ -18,7 +18,8 @@ import type Anthropic from "@anthropic-ai/sdk";
 import { pcmToWav } from "./wav.ts";
 import { verifyMetaSignature } from "./verify.ts";
 import { istDate, decideBudget, rollAllowance, intOr, creditsOr0, type AllowanceState } from "./budget.ts";
-import { generateReply, updateProfile } from "./llm.ts";
+import { generateReply, updateProfile, REPLY_DEADLINE_MS } from "./llm.ts";
+import { startClock, capped, type Clock, SPEAK_AND_SEND_RESERVE_MS, SEND_RESERVE_MS, MIN_STAGE_MS, PROFILE_MIN_MS } from "./deadline.ts";
 import { publicNote, publicFailure } from "./health.ts";
 import {
   type ChatwootEvent, verifyChatwootSignature, safeEqual, isIncomingMessage, contactOf, instagramUsername,
@@ -67,7 +68,7 @@ const PCM_RATE = 24000; // must match output_format=pcm_24000 below
 const AUDIO_TTL_S = 300; // Instagram fetches within seconds; 5 min is generous
 const SEEN_TTL_S = 600; // deliveries get retried; dedupe on message id
 const TOKEN_CHECK_TTL_S = 300; // /health re-validates tokens at most this often
-const VERSION = "0.8.0";
+const VERSION = "0.8.1";
 const HISTORY_TURNS = 30; // messages kept per person for context
 // History and the long-term profile are kept indefinitely (no KV expiry): the friend
 // may not write for weeks. History is bounded by HISTORY_TURNS instead.
@@ -78,6 +79,7 @@ const MAX_BODY_BYTES = 1024 * 1024; // webhook deliveries are a few KB; refuse a
 const GATEWAY_CHECK_TTL_MS = 60_000; // /health probes the LLM gateway at most this often per isolate
 const UPSTREAM_CHECK_TIMEOUT_MS = 8000; // a hung upstream must not hang /health
 const TTS_TIMEOUT_MS = 15_000; // the reply has 30 s in waitUntil; a hung TTS call must fail inside it
+const FAILED_CHECK_TTL_S = 60; // a failed token check is re-tried sooner than a good one is re-validated (60 is KV's minimum)
 const DEFAULT_DAILY_CREDITS = 1500; // used when DAILY_CREDIT_LIMIT is set but is not a number
 
 // ---- Meta webhook payload (only the fields used) ----------------------------
@@ -115,7 +117,7 @@ export default {
       // Acknowledge immediately. Meta redelivers if it does not get a 2xx within
       // a few seconds, and a redelivery would mean a second voice note. The real
       // work (TTS + send) runs after the response is on the wire.
-      ctx.waitUntil(processWebhook(body, env));
+      ctx.waitUntil(processWebhook(body, env, startClock()));
       return text("ok");
     }
 
@@ -133,11 +135,12 @@ export default {
       }
       let evt: ChatwootEvent;
       try { evt = JSON.parse(new TextDecoder().decode(raw)); } catch { return text("bad json", 400); }
-      ctx.waitUntil(handleChatwootEvent(evt, env).catch((e) => console.error("chatwoot event failed:", (e as Error).message)));
+      ctx.waitUntil(handleChatwootEvent(evt, env, startClock()).catch((e) => console.error("chatwoot event failed:", (e as Error).message)));
       return text("ok");
     }
 
-    if (url.pathname.startsWith("/audio/") && req.method === "GET") return serveAudio(url.pathname.slice(7), env);
+    // HEAD too: a fetcher that checks the file before downloading it must not be told it is missing.
+    if (url.pathname.startsWith("/audio/") && (req.method === "GET" || req.method === "HEAD")) return serveAudio(url.pathname.slice(7), env, req.method === "HEAD");
 
     return text("not found", 404);
   },
@@ -155,11 +158,11 @@ function verifyHandshake(url: URL, env: Env): Response {
   return text(challenge);
 }
 
-async function serveAudio(key: string, env: Env): Promise<Response> {
+async function serveAudio(key: string, env: Env, headOnly = false): Promise<Response> {
   if (!/^[0-9a-f-]{36}$/.test(key)) return text("not found", 404);
   const wav = await env.KV.get(`audio:${key}`, { type: "arrayBuffer" });
   if (!wav) return text("gone", 404);
-  return new Response(wav, {
+  return new Response(headOnly ? null : wav, {
     headers: {
       "content-type": "audio/wav",
       "content-length": String(wav.byteLength),
@@ -204,20 +207,20 @@ async function health(env: Env): Promise<Response> {
 
 // ---- Meta route --------------------------------------------------------------
 
-async function processWebhook(body: WebhookBody, env: Env): Promise<void> {
+async function processWebhook(body: WebhookBody, env: Env, clock: Clock): Promise<void> {
   if (body.object !== "instagram") return;
   for (const entry of body.entry ?? []) {
     // The Page can be linked to exactly one Instagram account, but be explicit:
     // events for any other account are not ours to answer.
     if (env.IG_USER_ID && entry.id && entry.id !== env.IG_USER_ID) continue;
     for (const evt of entry.messaging ?? []) {
-      try { await handleEvent(evt, env); }
+      try { await handleEvent(evt, env, clock); }
       catch (e) { console.error("handleEvent failed:", (e as Error).message); }
     }
   }
 }
 
-async function handleEvent(evt: MessagingEvent, env: Env): Promise<void> {
+async function handleEvent(evt: MessagingEvent, env: Env, clock: Clock): Promise<void> {
   const msg = evt.message;
   // Reactions, read receipts and postbacks arrive without a message.
   if (!msg) return;
@@ -264,13 +267,13 @@ async function handleEvent(evt: MessagingEvent, env: Env): Promise<void> {
     // Instagram fetches the audio from us, so park it in KV briefly.
     const key = crypto.randomUUID();
     await env.KV.put(`audio:${key}`, wav, { expirationTtl: AUDIO_TTL_S });
-    await sendAudio(env, from, `${env.PUBLIC_ORIGIN}/audio/${key}`);
-  }, images);
+    await sendAudio(env, from, `${env.PUBLIC_ORIGIN}/audio/${key}`, sendTimeout(clock));
+  }, images, clock);
 }
 
 // ---- Chatwoot route ----------------------------------------------------------
 
-async function handleChatwootEvent(evt: ChatwootEvent, env: Env): Promise<void> {
+async function handleChatwootEvent(evt: ChatwootEvent, env: Env, clock: Clock): Promise<void> {
   // Our own sends come back as message_created too (message_type outgoing), as
   // do private notes and everything the owner types in Chatwoot or in the
   // Instagram app. Only what the other person wrote is a prompt.
@@ -304,12 +307,12 @@ async function handleChatwootEvent(evt: ChatwootEvent, env: Env): Promise<void> 
   if (images.length) console.log(`images: ${images.length} attached for the model`);
   await replyTo(env, { key: `cw:${contact.id}`, label: who }, incoming, async (wav, said) => {
     // Chatwoot stores the file and hands Instagram a URL to it; nothing for us to host.
-    await sendChatwootAudio(env, conversationId, wav);
+    await sendChatwootAudio(env, conversationId, wav, sendTimeout(clock));
     // Leave the words next to the voice note, for the owner reading the thread
     // in Chatwoot. Private, so Instagram never sees it. Not worth failing over.
-    try { await sendChatwootNote(env, conversationId, `🔊 ${said}`); }
+    try { await sendChatwootNote(env, conversationId, `🔊 ${said}`, sendTimeout(clock)); }
     catch (e) { console.warn("chatwoot note failed:", (e as Error).message); }
-  }, images);
+  }, images, clock);
 }
 
 // ---- the reply pipeline, shared by both routes -------------------------------
@@ -319,7 +322,12 @@ type Deliver = (wav: ArrayBuffer, said: string, kind: string) => Promise<void>;
 
 type ImageBlock = { media_type: "image/jpeg" | "image/png" | "image/gif" | "image/webp"; data: string };
 
-async function replyTo(env: Env, person: Person, incoming: string, deliver: Deliver, images: ImageBlock[] = []): Promise<void> {
+// What a send may take: its usual cap, or whatever is left of the window if that is less.
+function sendTimeout(clock: Clock): number {
+  return capped(clock, SEND_TIMEOUT_MS, 0, MIN_STAGE_MS);
+}
+
+async function replyTo(env: Env, person: Person, incoming: string, deliver: Deliver, images: ImageBlock[], clock: Clock): Promise<void> {
   const cooldownMin = intOr(env.REPLY_COOLDOWN_MINUTES, 0);
   const lastKey = `last_reply:${person.key}`;
   if (cooldownMin > 0) {
@@ -331,7 +339,8 @@ async function replyTo(env: Env, person: Person, incoming: string, deliver: Deli
   const today = istDate();
   const used = creditsOr0(await env.KV.get(`usage:${today}`));
   const limit = await todaysAllowance(env, today);
-  const maxChars = parseInt(env.MAX_REPLY_CHARS || "160", 10) || 160; // a typo in the var must not disable the cap
+  const maxCharsVar = intOr(env.MAX_REPLY_CHARS, 160);
+  const maxChars = maxCharsVar > 0 ? maxCharsVar : 160; // a typo (or a zero, or a minus sign) in the var must not disable the cap
   const signoffSent = !!(await env.KV.get(`signoff:${today}`));
   const decision = decideBudget(used, limit, maxChars, env.SIGNOFF_TEXT.length + 10, signoffSent);
   if (decision.kind === "stop") { console.log(`budget: ${used}/${limit} credits used today, staying quiet`); return; }
@@ -353,15 +362,25 @@ async function replyTo(env: Env, person: Person, incoming: string, deliver: Deli
         ] }]
       : history;
     const profile = (await env.KV.get(`profile:${person.key}`)) ?? "";
-    const r = await generateReply(env, turn, Math.min(maxChars, decision.room), profile);
-    said = r.text; kind = r.kind;
+    // The model gets its usual deadline, less whatever the steps before it (photo
+    // downloads, an earlier event in the same delivery) already used: speaking and
+    // sending must still fit in what is left. With no time to think, say the
+    // fallback line rather than nothing.
+    const thinkMs = capped(clock, REPLY_DEADLINE_MS, SPEAK_AND_SEND_RESERVE_MS, 0);
+    if (thinkMs < MIN_STAGE_MS) {
+      console.warn(`claude: skipped, only ${clock.left()} ms left of the reply window`);
+      said = env.FALLBACK_TEXT; kind = "fallback";
+    } else {
+      const r = await generateReply(env, turn, Math.min(maxChars, decision.room), profile, thinkMs);
+      said = r.text; kind = r.kind;
+    }
   }
   // Log the line itself. This is a one-owner bot; seeing what it said to the one
   // person it talks to is how the persona gets tuned.
   console.log(`say (${kind}, ${said.length} chars): ${said}`);
 
   // ---- speak it ------------------------------------------------------------
-  const { pcm, cost } = await tts(env, said);
+  const { pcm, cost } = await tts(env, said, capped(clock, TTS_TIMEOUT_MS, SEND_RESERVE_MS, MIN_STAGE_MS));
   // ElevenLabs has charged for this the moment TTS returns, so record it now,
   // before the send. A failed send must not leave the day's budget
   // under-reporting what was actually spent.
@@ -394,9 +413,14 @@ async function replyTo(env: Env, person: Person, incoming: string, deliver: Deli
   if (kind === "reply" || kind === "refusal") {
     const countKey = `profile_count:${person.key}`;
     const count = creditsOr0(await env.KV.get(countKey)) + 1;
-    if (count >= PROFILE_EVERY) {
+    if (count >= PROFILE_EVERY && clock.left() < PROFILE_MIN_MS) {
+      // Not enough of the window left for a second model call: starting one only to
+      // have the runtime cut it off teaches nothing. The count stays due.
+      console.log(`profile refresh put off: ${clock.left()} ms left of the reply window`);
+      await env.KV.put(countKey, String(count));
+    } else if (count >= PROFILE_EVERY) {
       const profileKey = `profile:${person.key}`;
-      const updated = await updateProfile(env, (await env.KV.get(profileKey)) ?? "", history);
+      const updated = await updateProfile(env, (await env.KV.get(profileKey)) ?? "", history, capped(clock, REPLY_DEADLINE_MS, 0, MIN_STAGE_MS));
       if (updated) { await env.KV.put(profileKey, updated); console.log(`profile updated: ${updated.length} chars`); }
       await env.KV.put(countKey, "0");
     } else {
@@ -476,14 +500,14 @@ async function firstSighting(env: Env, key: string): Promise<boolean> {
 // carries `character-cost`; recording that instead of text.length keeps the
 // daily budget exact. eleven_v3 has billed about half a credit per character
 // on Tamil script, so counting characters over-charged the budget two-to-one.
-async function tts(env: Env, textToSpeak: string): Promise<{ pcm: ArrayBuffer; cost: number }> {
+async function tts(env: Env, textToSpeak: string, timeoutMs: number = TTS_TIMEOUT_MS): Promise<{ pcm: ArrayBuffer; cost: number }> {
   const res = await fetch(
     `https://api.elevenlabs.io/v1/text-to-speech/${env.ELEVENLABS_VOICE_ID}?output_format=pcm_${PCM_RATE}`,
     {
       method: "POST",
       headers: { "xi-api-key": env.ELEVENLABS_API_KEY!, "content-type": "application/json" },
       body: JSON.stringify({ text: textToSpeak, model_id: env.ELEVENLABS_MODEL_ID }),
-      signal: AbortSignal.timeout(TTS_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     },
   );
   if (!res.ok) throw new Error(`elevenlabs ${res.status}: ${(await res.text()).slice(0, 300)}`);
@@ -495,12 +519,12 @@ async function tts(env: Env, textToSpeak: string): Promise<{ pcm: ArrayBuffer; c
 // Instagram messaging through a linked Facebook Page uses the Messenger Platform
 // endpoint on graph.facebook.com, addressed by PAGE id, with the recipient's
 // Instagram-scoped id. This is the "Instagram API with Facebook Login" path.
-async function sendAudio(env: Env, to: string, audioUrl: string): Promise<void> {
+async function sendAudio(env: Env, to: string, audioUrl: string, timeoutMs: number = SEND_TIMEOUT_MS): Promise<void> {
   const res = await fetch(`https://graph.facebook.com/${env.GRAPH_API_VERSION}/${env.IG_PAGE_ID}/messages`, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${env.IG_ACCESS_TOKEN}` },
     body: JSON.stringify({ recipient: { id: to }, message: { attachment: { type: "audio", payload: { url: audioUrl } } } }),
-    signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   const bodyText = await res.text();
   if (!res.ok) throw new Error(`graph send ${res.status}: ${bodyText.slice(0, 300)}`);
@@ -520,7 +544,9 @@ async function cachedCheck(env: Env, cacheKey: string, run: () => Promise<{ vali
   if (cached) return cached;
   const r = await run();
   const status: CheckResult = { valid: r.valid, checked_at: new Date().toISOString(), ...(r.note ? { note: r.note } : {}) };
-  await env.KV.put(cacheKey, JSON.stringify(status), { expirationTtl: TOKEN_CHECK_TTL_S });
+  // A failure is often a blip (one timeout, one 502). Remembering it as long as a
+  // success would leave /health red for five minutes after the upstream recovered.
+  await env.KV.put(cacheKey, JSON.stringify(status), { expirationTtl: r.valid ? TOKEN_CHECK_TTL_S : FAILED_CHECK_TTL_S });
   return status;
 }
 

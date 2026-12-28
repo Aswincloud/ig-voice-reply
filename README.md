@@ -31,6 +31,12 @@ Everyone else who messages you is ignored and, once configured, never logged.
   within a few seconds, and a redelivery is a second voice note. The handler returns
   `200` immediately and does the TTS and send in `ctx.waitUntil`. Deliveries are also
   deduplicated on the message id in case Meta retries anyway.
+- **One clock for the whole reply.** Cloudflare ends `waitUntil` 30 seconds after the
+  acknowledgement, without a log line. Photos, the model, speech and the send each
+  have their own timeout, and together those come to more than 30 seconds, so every
+  step gets the smaller of its own cap and what is left of the window
+  (`src/deadline.ts`). When the time to think is gone the fallback line is spoken:
+  he hears something, and the log says why.
 - **Compliant by construction.** The person always messages first, so every reply
   falls inside Meta's 24-hour window. Replying to your own account's inbound messages
   needs only Standard Access: **no App Review**.

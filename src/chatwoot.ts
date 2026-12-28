@@ -150,12 +150,12 @@ export function audioForm(wav: ArrayBuffer, filename = "reply.wav"): FormData {
   return fd;
 }
 
-export async function sendChatwootAudio(env: ChatwootEnv, conversationId: number, wav: ArrayBuffer): Promise<void> {
+export async function sendChatwootAudio(env: ChatwootEnv, conversationId: number, wav: ArrayBuffer, timeoutMs: number = SEND_TIMEOUT_MS): Promise<void> {
   const res = await fetch(messagesUrl(env, conversationId), {
     method: "POST",
     headers: { api_access_token: env.CHATWOOT_API_TOKEN! },
     body: audioForm(wav),
-    signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   const bodyText = await res.text();
   if (!res.ok) throw new Error(`chatwoot send ${res.status}: ${bodyText.slice(0, 300)}`);
@@ -163,12 +163,12 @@ export async function sendChatwootAudio(env: ChatwootEnv, conversationId: number
 
 // A private note is visible in Chatwoot only, never relayed to Instagram. Used to
 // leave the spoken text next to the voice note so the thread reads back.
-export async function sendChatwootNote(env: ChatwootEnv, conversationId: number, content: string): Promise<void> {
+export async function sendChatwootNote(env: ChatwootEnv, conversationId: number, content: string, timeoutMs: number = SEND_TIMEOUT_MS): Promise<void> {
   const res = await fetch(messagesUrl(env, conversationId), {
     method: "POST",
     headers: { api_access_token: env.CHATWOOT_API_TOKEN!, "content-type": "application/json" },
     body: JSON.stringify({ content, message_type: "outgoing", private: true }),
-    signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) throw new Error(`chatwoot note ${res.status}: ${(await res.text()).slice(0, 300)}`);
 }

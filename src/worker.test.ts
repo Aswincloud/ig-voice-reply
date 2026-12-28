@@ -18,7 +18,8 @@ class FakeKV {
     if (type === "json") return JSON.parse(v as string);
     return v;
   }
-  async put(key: string, value: string | ArrayBuffer): Promise<void> { this.store.set(key, value); }
+  ttls = new Map<string, number | undefined>();
+  async put(key: string, value: string | ArrayBuffer, opts?: { expirationTtl?: number }): Promise<void> { this.store.set(key, value); this.ttls.set(key, opts?.expirationTtl); }
 }
 
 interface Call { url: string; method: string; headers: Headers; body: unknown }
@@ -49,7 +50,15 @@ beforeEach(() => {
     return new Response("unexpected", { status: 500 });
   }) as typeof fetch;
 });
-afterEach(() => { globalThis.fetch = realFetch; });
+afterEach(() => { globalThis.fetch = realFetch; Date.now = realNow; });
+
+// The reply window is 30 s of wall-clock time. Tests that need a slow upstream
+// move the clock instead of waiting: `elapse` is called from inside a stub.
+const realNow = Date.now;
+function elapse(ms: number): void {
+  const now = Date.now;
+  Date.now = () => now() + ms;
+}
 
 const isClaude = (url: string) => new URL(url).pathname.endsWith("/v1/messages");
 const calledTo = (prefix: string) => calls.filter((c) => c.url.startsWith(prefix));
@@ -513,4 +522,81 @@ test("/health probes the LLM gateway at most once per minute, however often it i
     assert.deepEqual([body.llm_gateway.reachable, body.llm_gateway.via], [true, "internet"]);
   }
   assert.equal(probes, 1);
+});
+
+// ---- the 30-second reply window ------------------------------------------------
+
+test("when the photos used up the window, the fallback line is spoken instead of nothing", async () => {
+  const env = makeEnv();
+  const stub = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).startsWith("https://cdn.example/")) elapse(20_000); // a very slow CDN
+    return stub(input, init);
+  }) as typeof fetch;
+  await run(env, metaPost(dm("999", "", "m-slow", { attachments: [{ type: "image", payload: { url: "https://cdn.example/p.jpg" } }] })));
+  assert.equal(calls.filter((c) => isClaude(c.url)).length, 0); // no time left to think
+  const [tts] = calledTo("https://api.elevenlabs.io/");
+  assert.equal((tts.body as { text: string }).text, "say again?");
+  assert.equal(calledTo("https://graph.facebook.com/v24.0/111/messages").length, 1);
+});
+
+test("a slow reply leaves the long-term profile for next time instead of starting a call that cannot finish", async () => {
+  const env = makeEnv();
+  await env.KV.put("profile_count:cw:12", "9");
+  let n = 0;
+  claude = () => { n++; elapse(15_000); return claudeSays("வணக்கம் டா!"); };
+  const stub = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).startsWith("https://api.elevenlabs.io/")) elapse(9_000);
+    return stub(input, init);
+  }) as typeof fetch;
+  await run(env, chatwootPost(cwMessage()));
+  assert.equal(n, 1); // the reply, and no profile call
+  assert.equal(calledTo("https://chatwoot.example/api/v1/accounts/2/conversations/77/messages").length, 2); // still delivered
+  assert.equal(await env.KV.get("profile_count:cw:12"), "10"); // still due
+  // The next message, answered quickly, does the refresh.
+  claude = () => claudeSays(++n === 2 ? "சரி டா!" : "- likes tea");
+  globalThis.fetch = stub;
+  Date.now = realNow;
+  await run(env, chatwootPost(cwMessage({ id: 502 })));
+  assert.equal(await env.KV.get("profile:cw:12"), "- likes tea");
+  assert.equal(await env.KV.get("profile_count:cw:12"), "0");
+});
+
+// ---- small things ----------------------------------------------------------------
+
+test("HEAD on a voice note answers like GET, without the body", async () => {
+  const env = makeEnv();
+  await run(env, metaPost(dm("999", "hi da")));
+  const [send] = calledTo("https://graph.facebook.com/v24.0/111/messages");
+  const path = new URL((send.body as { message: { attachment: { payload: { url: string } } } }).message.attachment.payload.url).pathname;
+  const head = await run(env, new Request(`https://bot.example${path}`, { method: "HEAD" }));
+  assert.equal(head.status, 200);
+  assert.equal(head.headers.get("content-type"), "audio/wav");
+  assert.equal(head.headers.get("content-length"), String(44 + 480));
+  assert.equal((await head.arrayBuffer()).byteLength, 0);
+  assert.equal((await run(env, new Request("https://bot.example/audio/00000000-0000-0000-0000-000000000000", { method: "HEAD" }))).status, 404);
+  assert.equal((await run(env, new Request(`https://bot.example${path}`, { method: "DELETE" }))).status, 404);
+});
+
+test("/health remembers a failed token check for a minute, a good one for five", async () => {
+  const env = makeEnv();
+  const stub = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).startsWith("https://chatwoot.example/")) return new Response("bad gateway", { status: 502 });
+    return stub(input, init);
+  }) as typeof fetch;
+  await run(env, get("/health"));
+  assert.equal(env.KV.ttls.get("health:token"), 300);
+  assert.equal(env.KV.ttls.get("health:chatwoot"), 60);
+});
+
+test("a MAX_REPLY_CHARS that is not a positive number falls back to the default cap", async () => {
+  for (const bad of ["-5", "0", "lots", ""]) {
+    const env = makeEnv({ MAX_REPLY_CHARS: bad });
+    claude = () => claudeSays(`${"அ".repeat(100)}. ${"ஆ".repeat(100)}.`);
+    await run(env, metaPost(dm("999", "hi", `m-${bad}`)));
+    const [tts] = calledTo("https://api.elevenlabs.io/").slice(-1);
+    assert.equal((tts.body as { text: string }).text, `${"அ".repeat(100)}.`, bad);
+  }
 });
