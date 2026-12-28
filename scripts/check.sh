@@ -49,6 +49,7 @@ else
 fi
 expect 404 "chatwoot path does not answer GET" "$BASE/chatwoot/definitely-wrong"
 expect 404 "unknown audio key is 404, not 500" "$BASE/audio/00000000-0000-0000-0000-000000000000"
+expect 404 "HEAD on an unknown audio key is 404" -I "$BASE/audio/00000000-0000-0000-0000-000000000000"
 expect 404 "audio key with bad shape is 404" "$BASE/audio/../etc/passwd"
 expect 404 "unknown path" "$BASE/nope"
 echo
