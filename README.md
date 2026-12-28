@@ -37,6 +37,9 @@ Everyone else who messages you is ignored and, once configured, never logged.
   step gets the smaller of its own cap and what is left of the window
   (`src/deadline.ts`). When the time to think is gone the fallback line is spoken:
   he hears something, and the log says why.
+- **Late is worse than never.** A delivery that arrives more than 30 minutes after the
+  message was written (Meta retries for up to 36 hours after an outage) is logged and
+  not answered: a voice note replying to this morning's message would come out of nowhere.
 - **Compliant by construction.** The person always messages first, so every reply
   falls inside Meta's 24-hour window. Replying to your own account's inbound messages
   needs only Standard Access: **no App Review**.

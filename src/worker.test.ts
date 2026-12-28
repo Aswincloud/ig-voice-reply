@@ -6,6 +6,7 @@ import { test, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import worker from "./worker.ts";
+import { sentAtMs } from "./deadline.ts";
 
 // ---- fakes -------------------------------------------------------------------
 
@@ -18,6 +19,7 @@ class FakeKV {
     if (type === "json") return JSON.parse(v as string);
     return v;
   }
+  async delete(key: string): Promise<void> { this.store.delete(key); this.ttls.delete(key); }
   ttls = new Map<string, number | undefined>();
   async put(key: string, value: string | ArrayBuffer, opts?: { expirationTtl?: number }): Promise<void> { this.store.set(key, value); this.ttls.set(key, opts?.expirationTtl); }
 }
@@ -599,4 +601,73 @@ test("a MAX_REPLY_CHARS that is not a positive number falls back to the default 
     const [tts] = calledTo("https://api.elevenlabs.io/").slice(-1);
     assert.equal((tts.body as { text: string }).text, `${"அ".repeat(100)}.`, bad);
   }
+});
+
+// ---- late deliveries and the once-a-day sign-off -----------------------------------
+
+const withTimestamp = (payload: ReturnType<typeof dm>, timestamp: number) => {
+  payload.entry[0].messaging[0] = { ...payload.entry[0].messaging[0], timestamp } as never;
+  return payload;
+};
+
+test("Meta route: a delivery long after the message was written is not answered", async () => {
+  const env = makeEnv();
+  await run(env, metaPost(withTimestamp(dm("999", "hi da", "m-old"), Date.now() - 3 * 3600_000)));
+  assert.equal(calls.length, 0);
+  // Not marked as seen and not in the history: it was simply too late.
+  assert.equal(await env.KV.get("history:999"), null);
+  await run(env, metaPost(withTimestamp(dm("999", "hi da", "m-new"), Date.now() - 20_000)));
+  assert.equal(calledTo("https://graph.facebook.com/v24.0/111/messages").length, 1);
+});
+
+test("Chatwoot route: a late delivery is not answered; a missing or odd timestamp is", async () => {
+  const env = makeEnv();
+  const old = Date.now() - 2 * 3600_000;
+  await run(env, chatwootPost(cwMessage({ id: 601, created_at: Math.floor(old / 1000) })));
+  await run(env, chatwootPost(cwMessage({ id: 602, created_at: new Date(old).toISOString() })));
+  assert.equal(calls.length, 0);
+  await run(env, chatwootPost(cwMessage({ id: 603, created_at: new Date().toISOString() })));
+  await run(env, chatwootPost(cwMessage({ id: 604, created_at: "soon" })));
+  await run(env, chatwootPost(cwMessage({ id: 605, created_at: Math.floor(Date.now() / 1000) })));
+  assert.equal(calledTo("https://api.elevenlabs.io/").length, 3);
+});
+
+test("sentAtMs reads milliseconds, seconds and ISO strings, and nothing else", () => {
+  assert.equal(sentAtMs(1798502400000), 1798502400000);
+  assert.equal(sentAtMs(1798502400), 1798502400000);
+  assert.equal(sentAtMs("1798502400"), 1798502400000);
+  assert.equal(sentAtMs("2026-12-29T00:00:00.000Z"), Date.parse("2026-12-29T00:00:00.000Z"));
+  for (const bad of [undefined, null, "", "soon", 0, -5, NaN, {}, []]) assert.equal(sentAtMs(bad), undefined);
+});
+
+test("a message that arrives while the sign-off is being spoken does not get a second sign-off", async () => {
+  const env = makeEnv({ DAILY_CREDIT_LIMIT: "100", DAILY_CREDIT_MAX: "100" });
+  const stub = globalThis.fetch;
+  let nested = false;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).startsWith("https://api.elevenlabs.io/") && !nested) {
+      nested = true;
+      await run(env, metaPost(dm("999", "are you there?", "m-second"))); // his next message, mid-speech
+    }
+    return stub(input, init);
+  }) as typeof fetch;
+  await run(env, metaPost(dm("999", "hi", "m-first")));
+  const spoken = calledTo("https://api.elevenlabs.io/").map((c) => (c.body as { text: string }).text);
+  assert.deepEqual(spoken, ["bye for today"]);
+});
+
+test("a sign-off that could not be spoken is tried again on the next message", async () => {
+  const env = makeEnv({ DAILY_CREDIT_LIMIT: "100", DAILY_CREDIT_MAX: "100" });
+  const stub = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).startsWith("https://api.elevenlabs.io/")) return new Response("busy", { status: 503 });
+    return stub(input, init);
+  }) as typeof fetch;
+  await run(env, metaPost(dm("999", "hi", "m-a")));
+  assert.equal(calledTo("https://graph.facebook.com/").length, 0);
+  globalThis.fetch = stub;
+  await run(env, metaPost(dm("999", "hi again", "m-b")));
+  assert.equal(calledTo("https://graph.facebook.com/v24.0/111/messages").length, 1);
+  await run(env, metaPost(dm("999", "hello?", "m-c")));
+  assert.equal(calledTo("https://graph.facebook.com/v24.0/111/messages").length, 1); // once
 });

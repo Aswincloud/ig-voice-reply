@@ -19,7 +19,7 @@ import { pcmToWav } from "./wav.ts";
 import { verifyMetaSignature } from "./verify.ts";
 import { istDate, decideBudget, rollAllowance, intOr, creditsOr0, type AllowanceState } from "./budget.ts";
 import { generateReply, updateProfile, REPLY_DEADLINE_MS } from "./llm.ts";
-import { startClock, capped, type Clock, SPEAK_AND_SEND_RESERVE_MS, SEND_RESERVE_MS, MIN_STAGE_MS, PROFILE_MIN_MS } from "./deadline.ts";
+import { startClock, capped, sentAtMs, type Clock, SPEAK_AND_SEND_RESERVE_MS, SEND_RESERVE_MS, MIN_STAGE_MS, PROFILE_MIN_MS } from "./deadline.ts";
 import { publicNote, publicFailure } from "./health.ts";
 import {
   type ChatwootEvent, verifyChatwootSignature, safeEqual, isIncomingMessage, contactOf, instagramUsername,
@@ -80,6 +80,10 @@ const GATEWAY_CHECK_TTL_MS = 60_000; // /health probes the LLM gateway at most t
 const UPSTREAM_CHECK_TIMEOUT_MS = 8000; // a hung upstream must not hang /health
 const TTS_TIMEOUT_MS = 15_000; // the reply has 30 s in waitUntil; a hung TTS call must fail inside it
 const FAILED_CHECK_TTL_S = 60; // a failed token check is re-tried sooner than a good one is re-validated (60 is KV's minimum)
+// A delivery this long after the message was written is a redelivery after an
+// outage (Meta retries for up to 36 hours) or a backlog. The conversation has
+// moved on; a voice note answering it now would come out of nowhere.
+const STALE_AFTER_MS = 30 * 60_000;
 const DEFAULT_DAILY_CREDITS = 1500; // used when DAILY_CREDIT_LIMIT is set but is not a number
 
 // ---- Meta webhook payload (only the fields used) ----------------------------
@@ -256,6 +260,7 @@ async function handleEvent(evt: MessagingEvent, env: Env, clock: Clock): Promise
   if (!env.ELEVENLABS_API_KEY || !env.ELEVENLABS_VOICE_ID || !env.IG_ACCESS_TOKEN || !env.IG_PAGE_ID) {
     console.error("not configured: need ELEVENLABS_API_KEY, ELEVENLABS_VOICE_ID, IG_ACCESS_TOKEN, IG_PAGE_ID"); return;
   }
+  if (isStale(evt.timestamp)) { console.log(`stale: message written ${ageMinutes(evt.timestamp)} min ago, not answered`); return; }
   if (msg.mid && !(await firstSighting(env, `seen:${msg.mid}`))) return;
 
   // Same treatment as the Chatwoot route: each attachment becomes a note the
@@ -298,6 +303,7 @@ async function handleChatwootEvent(evt: ChatwootEvent, env: Env, clock: Clock): 
   if (!env.ELEVENLABS_API_KEY || !env.ELEVENLABS_VOICE_ID || !env.CHATWOOT_API_TOKEN || !env.CHATWOOT_BASE_URL || !env.CHATWOOT_ACCOUNT_ID) {
     console.error("not configured: need ELEVENLABS_API_KEY, ELEVENLABS_VOICE_ID, CHATWOOT_API_TOKEN, CHATWOOT_BASE_URL, CHATWOOT_ACCOUNT_ID"); return;
   }
+  if (isStale(evt.created_at)) { console.log(`stale: message written ${ageMinutes(evt.created_at)} min ago, not answered`); return; }
   if (evt.id !== undefined && !(await firstSighting(env, `seen:cw:${evt.id}`))) return;
 
   const incoming = describeIncoming(evt);
@@ -380,7 +386,19 @@ async function replyTo(env: Env, person: Person, incoming: string, deliver: Deli
   console.log(`say (${kind}, ${said.length} chars): ${said}`);
 
   // ---- speak it ------------------------------------------------------------
-  const { pcm, cost } = await tts(env, said, capped(clock, TTS_TIMEOUT_MS, SEND_RESERVE_MS, MIN_STAGE_MS));
+  // The sign-off is said once a day. Mark it as sent before speaking it, not
+  // after: his next message often arrives while this one is still being spoken,
+  // and it would find no mark and say goodbye a second time. If speaking fails,
+  // the mark is taken back so the next message tries again.
+  if (kind === "signoff") await env.KV.put(`signoff:${today}`, "1", { expirationTtl: USAGE_TTL_S });
+  let spoken: { pcm: ArrayBuffer; cost: number };
+  try {
+    spoken = await tts(env, said, capped(clock, TTS_TIMEOUT_MS, SEND_RESERVE_MS, MIN_STAGE_MS));
+  } catch (e) {
+    if (kind === "signoff") await env.KV.delete(`signoff:${today}`);
+    throw e;
+  }
+  const { pcm, cost } = spoken;
   // ElevenLabs has charged for this the moment TTS returns, so record it now,
   // before the send. A failed send must not leave the day's budget
   // under-reporting what was actually spent.
@@ -389,7 +407,6 @@ async function replyTo(env: Env, person: Person, incoming: string, deliver: Deli
   // overlap, and each would otherwise overwrite the other's spend with its own.
   const nowUsed = creditsOr0(await env.KV.get(`usage:${today}`)) + cost;
   await env.KV.put(`usage:${today}`, String(nowUsed), { expirationTtl: USAGE_TTL_S });
-  if (kind === "signoff") await env.KV.put(`signoff:${today}`, "1", { expirationTtl: USAGE_TTL_S });
 
   const wav = pcmToWav(pcm, PCM_RATE);
   await deliver(wav, said, kind);
@@ -487,6 +504,16 @@ async function probeGateway(env: Env): Promise<GatewayStatus> {
     console.warn("gateway probe:", (e as Error).message);
     return { via, reachable: false, error: publicFailure(e) };
   }
+}
+
+// Only a message known to be old is stale: no timestamp, no opinion.
+function isStale(raw: unknown): boolean {
+  const at = sentAtMs(raw);
+  return at !== undefined && Date.now() - at > STALE_AFTER_MS;
+}
+
+function ageMinutes(raw: unknown): number {
+  return Math.round((Date.now() - (sentAtMs(raw) ?? Date.now())) / 60_000);
 }
 
 // True the first time a key is seen; false on a redelivery.

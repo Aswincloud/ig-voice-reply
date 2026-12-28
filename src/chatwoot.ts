@@ -32,6 +32,7 @@ export interface ChatwootEvent {
   content?: string | null;
   message_type?: string | number; // "incoming" | "outgoing" | "template" (0 | 1 | 2 in older payloads)
   private?: boolean;
+  created_at?: number | string; // when the message was written: unix seconds, or an ISO string
   content_type?: string;
   attachments?: ChatwootAttachment[];
   sender?: ChatwootContact;

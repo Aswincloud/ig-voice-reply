@@ -34,3 +34,16 @@ export function startClock(windowMs: number = WORK_WINDOW_MS, now: () => number 
 export function capped(clock: Clock, capMs: number, reserveMs = 0, floorMs = 0): number {
   return Math.max(floorMs, Math.min(capMs, clock.left() - reserveMs));
 }
+
+// When a message was written, in ms, from what either route reports: Meta sends
+// milliseconds, Chatwoot seconds or an ISO string depending on the version.
+// Undefined when absent or unreadable.
+export function sentAtMs(raw: unknown): number | undefined {
+  if (typeof raw === "string" && raw.trim() !== "") {
+    const asNumber = Number(raw);
+    const t = Number.isFinite(asNumber) ? asNumber : Date.parse(raw);
+    return Number.isFinite(t) && t > 0 ? (t < 1e11 ? t * 1000 : t) : undefined;
+  }
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return undefined;
+  return raw < 1e11 ? raw * 1000 : raw; // below 1e11 it can only be seconds (ms would be 1973)
+}
